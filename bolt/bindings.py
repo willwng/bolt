@@ -151,11 +151,19 @@ def update_colliders(load_result: ModelLoadResult):
     model_loader.update_colliders(
         load_result=load_result,
     )
+    m, d = load_result.model, load_result.data
+    if m.opt.fused:  # the fused force kernel bakes in the geom pairs
+        from bolt._src.cuda import pipeline
+        pipeline.rebuild(m, d)
     return
 
 
 def reinitialize_model(m: Model, d: Data, ):
-    """ Re-initialize the model (i.e., if any parameters have changed). """
+    """
+    Re-initialize the model (i.e., if any parameters have changed). With m.opt.fused, also rebuilds the fused kernels
+    and checks the model is still supported (a ValueError lists what isn't): call it after changing the model and
+    before capturing a graph
+    """
     for muscle in m.muscle_data:
         muscle_helper.adjust_norm_fiber_length_range(muscle, m.opt.contraction_type)
 
@@ -169,6 +177,10 @@ def reinitialize_model(m: Model, d: Data, ):
 
     d.world_reset.fill_(True)
     bolt.reset(m, d)
+
+    if m.opt.fused:  # Need to rebuild the kernels
+        from bolt._src.cuda import pipeline
+        pipeline.rebuild(m, d)
 
 
 def create_renderer(
@@ -338,7 +350,7 @@ def set_fused(m: Model, d: Data, enabled: bool):
     """
     if enabled:
         from bolt._src.cuda import pipeline
-        pipeline.get(m, d)
+        pipeline.rebuild(m, d)
     m.opt.fused = enabled
 
 

@@ -235,6 +235,32 @@ def test_unsupported_models_raise():
                         requires_visuals=False, muscle_fn_path=FN_PATH_FILE, fused=True)
 
 
+def test_reinitialize_rechecks_options():
+    """ An unsupported option set after load_model(fused=True) is reported by reinitialize_model, not at capture """
+    lr = _load(n_worlds=2)
+    bolt.set_implicit_friction_damping(lr.model, True)
+    with pytest.raises(ValueError, match="implicit friction damping"):
+        bolt.reinitialize_model(lr.model, lr.data)
+
+
+def test_reinitialize_rebuilds_for_model_changes():
+    """
+    The kernels bake in the model, so a change after load_model(fused=True) (here the activation dynamics) is picked
+    up by reinitialize_model, after which the step still captures into a graph
+    """
+    lr = _load(n_worlds=2)
+    m, d = lr.model, lr.data
+    assert not pipeline.get(m, d).muscle.activation_dgf
+    bolt.set_activation_type(m, bolt.ActivationType.DGF)
+    bolt.reinitialize_model(m, d)
+    assert pipeline.get(m, d).muscle.activation_dgf
+    with wp.ScopedCapture() as capture:
+        step_mod.increment_next_time(m, d, 0.01)
+        step_mod.step(m, d)
+    wp.capture_launch(capture.graph)
+    assert np.isfinite(d.qpos.numpy()).all()
+
+
 STEP_STATE = ["time", "qpos", "qvel", "m_state", "m_act", "a_act", "step_size", "prev_error", "step_accepted"]
 STEP_WORLDS = 64
 

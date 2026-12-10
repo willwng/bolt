@@ -19,6 +19,7 @@ from . import build
 from . import cached
 from . import driver
 from . import force_spec
+from . import invalidate
 from . import muscle_spec
 from . import skeleton_spec
 from .driver import ARG_FLOAT
@@ -222,6 +223,15 @@ class FusedPipeline:
 def build_stages(m, d) -> FusedPipeline:
     """ The fused kernels of (m, d), built on first use, for any model stage_problems accepts (tests, profiling) """
     return cached(m, d, "pipeline", (), lambda: FusedPipeline(m, d))
+
+
+def rebuild(m, d) -> FusedPipeline:
+    """
+    Rebuilds the fused pipeline of (m, d) from the model as it is now (the generated kernels bake in its tree, geom
+    pairs, muscle paths and options), raising if m.opt.fused doesn't support it any more. Call after changing the model
+    """
+    invalidate(d)
+    return get(m, d)
 
 
 def get(m, d) -> FusedPipeline:
