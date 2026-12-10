@@ -2,6 +2,8 @@ import warp as wp
 
 from bolt.consts import BOLT_SIG_REAL
 from bolt.types import ActuatorMetadata
+from bolt.types import FiberVelocityInfo
+from bolt.types import MuscleLengthInfo
 from bolt.types import Data
 from bolt.types import Model
 from bolt.types import MuscleMetadata
@@ -9,6 +11,7 @@ from bolt.types import StatefulContact
 
 from .. import math
 from ..kinematics import mobilizers
+from ..muscle.curves import dgf
 from ..warp_util import event_scope
 from ..warp_util import launch
 
@@ -93,6 +96,58 @@ def _next_muscle_activation(
     act_out[worldid, muscle_id] = (wp.clamp(act, mm.min_activation, mm.max_activation))
 
 
+@wp.func
+def _fiber_state_jacobian(
+        mm: MuscleMetadata,
+        mli: MuscleLengthInfo,
+        fvi: FiberVelocityInfo,
+        activation: float,
+        activation_dot: float,
+        path_velocity: float,
+) -> wp.vec2:
+    """
+    Closed-form J = d sdot / ds and sdot_t = d sdot / dt at fixed s for a compliant fiber with DGF curves, from the
+    implicit-function theorem on the fiber-velocity equation solved by the contraction kernel:
+      G(v; s, L, a) = (a fal(s) fv(v) + fpe(s) + beta v) cos(phi(s)) - fse(lt(s, L)),   sdot = v_max v
+    Returns (0, 0) where the fiber state is clamped or G_v vanishes.
+    """
+    s = mli.norm_fiber_length
+    v = fvi.norm_fiber_velocity
+    if s <= mm.min_norm_fiber_length and v == 0.0:
+        return wp.vec2(0.0, 0.0)  # pinned at the minimum length, velocity zeroed by the contraction kernel
+    cphi = mli.cos_pennation_angle
+    sphi = mli.sin_pennation_angle
+    fal = mli.fiber_active_force_length_multiplier
+    fpe = mli.fiber_passive_force_length_multiplier
+    fv = fvi.fiber_force_velocity_multiplier
+    beta = mm.fiber_damping
+    a = activation
+
+    dfal = dgf.calc_active_force_length_multiplier_derivative(s, mm.active_force_width_scale)
+    dfpe = dgf.calc_passive_force_multiplier_derivative(s, mm.min_norm_fiber_length, mm.strain_at_one_norm_force)
+    dfse = dgf.calc_tendon_force_multiplier_derivative(mli.norm_tendon_length, True)
+    dfv = dgf.calc_force_velocity_multiplier_derivative(v)
+
+    # Constant-height pennation: phi' = -tan(phi) / s and d(s cos phi)/ds = 1 / cos phi above the minimum length;
+    # the pennation angle is evaluated at the clamped length below it (phi' = 0)
+    dphi = 0.0
+    dscos = cphi
+    if s > mm.min_norm_fiber_length and sphi > 0.0 and cphi > BOLT_SIG_REAL:
+        dphi = -(sphi / cphi) / s
+        dscos = 1.0 / cphi
+
+    F = a * fal * fv + fpe + beta * v
+    Gv = (a * fal * dfv + beta) * cphi
+    if wp.abs(Gv) < BOLT_SIG_REAL:
+        return wp.vec2(0.0, 0.0)
+    Gs = (a * dfal * fv + dfpe) * cphi - F * sphi * dphi + dfse * (mm.optimal_fiber_length / mm.tendon_slack_length) * dscos
+    GL = -dfse / mm.tendon_slack_length
+    Ga = fal * fv * cphi
+    jac = -mm.v_max * Gs / Gv
+    dot_t = -mm.v_max * (GL * path_velocity + Ga * activation_dot) / Gv
+    return wp.vec2(jac, dot_t)
+
+
 @wp.kernel
 def _next_muscle_state(
         # Model:
@@ -102,8 +157,14 @@ def _next_muscle_state(
         m_state_in: wp.array2d(dtype=float),
         m_state_dot_in: wp.array2d(dtype=float),
         actual_step_size_in: wp.array(dtype=float),
+        m_act_in: wp.array2d(dtype=float),
+        m_act_dot_in: wp.array2d(dtype=float),
+        muscle_velocity_in: wp.array2d(dtype=float),
+        muscle_length_info_in: wp.array2d(dtype=MuscleLengthInfo),
+        muscle_velocity_info_in: wp.array2d(dtype=FiberVelocityInfo),
         # In:
         scale: float,
+        linearly_implicit: bool,
         # Data out:
         m_state_out: wp.array2d(dtype=float),
 ):
@@ -119,7 +180,23 @@ def _next_muscle_state(
     step_size = actual_step_size_in[worldid] * scale
 
     norm_fiber_length = m_state_in[worldid, muscle_id]
-    norm_fiber_length += step_size * m_state_dot_in[worldid, muscle_id]
+    sdot = m_state_dot_in[worldid, muscle_id]
+    if linearly_implicit:
+        # Rosenbrock-W Euler: s += h (sdot + h sdot_t) / (1 - h J), with J and sdot_t at the evaluation point (the
+        # derivative's state: muscle info is written by the same fwd as m_state_dot, and m_act is not advanced yet)
+        jt = _fiber_state_jacobian(
+            mm,
+            muscle_length_info_in[worldid, muscle_id],
+            muscle_velocity_info_in[worldid, muscle_id],
+            m_act_in[worldid, muscle_id],
+            m_act_dot_in[worldid, muscle_id],
+            muscle_velocity_in[worldid, muscle_id],
+        )
+        # Only for fibers that are stiff on this step: elsewhere the explicit update is as stable and, right after a
+        # reset (fast-changing sdot of non-stiff fibers), more accurate
+        if -step_size * jt[0] > 0.5:
+            sdot = (sdot + step_size * jt[1]) / (1.0 - step_size * jt[0])
+    norm_fiber_length += step_size * sdot
     norm_fiber_length = wp.clamp(
         norm_fiber_length, mm.min_norm_fiber_length, mm.max_norm_fiber_length)
     m_state_out[worldid, muscle_id] = norm_fiber_length
@@ -231,21 +308,29 @@ def advance(
         qvel: wp.array,
         scale: float,
         time_scale: float,
-        symplectic: bool = True
+        symplectic: bool = True,
+        linearly_implicit_fibers: bool = False,
 ):
-    """Advance state and time given state derivatives"""
+    """
+    Advance state and time given state derivatives. With linearly_implicit_fibers (DGF curves only), compliant fiber
+    states use the linearly implicit update of _next_muscle_state; the muscle info in d must come from the fwd that
+    produced d.m_state_dot
+    """
     if m.nmuscle:
+        # Fiber states first: the linearly implicit update reads the activation at the evaluation point
+        launch(
+            _next_muscle_state,
+            dim=(d.nworld, m.nmuscle),
+            inputs=[m.muscle_metadata, d.integration_done, d.m_state, d.m_state_dot, d.actual_step_size,
+                    d.m_act, d.m_act_dot, d.muscle_velocity, d.muscle_length_info, d.muscle_velocity_info,
+                    scale, linearly_implicit_fibers],
+            outputs=[d.m_state],
+        )
         launch(
             _next_muscle_activation,
             dim=(d.nworld, m.nmuscle),
             inputs=[m.muscle_metadata, d.integration_done, d.m_act, d.m_act_dot, d.actual_step_size, scale],
             outputs=[d.m_act],
-        )
-        launch(
-            _next_muscle_state,
-            dim=(d.nworld, m.nmuscle),
-            inputs=[m.muscle_metadata, d.integration_done, d.m_state, d.m_state_dot, d.actual_step_size, scale],
-            outputs=[d.m_state],
         )
 
     if m.nactuator:

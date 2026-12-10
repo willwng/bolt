@@ -334,6 +334,9 @@ class Option:
       explicit_gravity: flag to compute gravity as an explicit force (or as fictitious acceleration)
       implicit_damping: flag to add h*damping to mass matrix for implicit damping
       implicit_friction_damping: flag to add h*(linearized Hunt-Crossley friction damping) to the articulated inertias
+      linearly_implicit_fibers: (adaptive Euler, DGF curves; default on) flag to update stiff compliant fiber states
+        (h*|J| > 0.5) linearly implicitly, s += h*(sdot + h*sdot_t)/(1 - h*J), with J = d sdot/ds and sdot_t =
+        d sdot/dt at fixed s in closed form; other fibers use the explicit update
       visuals: whether to handle visual geometry
       nbeam_visuals: number of beam visuals (for rendering beams joints)
 
@@ -368,6 +371,7 @@ class Option:
     explicit_gravity: bool
     implicit_damping: bool
     implicit_friction_damping: bool
+    linearly_implicit_fibers: bool
     visuals: bool
     nbeam_visuals: int
 

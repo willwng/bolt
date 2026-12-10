@@ -45,6 +45,7 @@ __all__ = [
     "geom_bodyid",
     "set_implicit_damping",
     "set_implicit_friction_damping",
+    "set_linearly_implicit_fibers",
     "set_activation_type",
     "set_contraction_type",
     "set_use_linear_stop",
@@ -324,6 +325,11 @@ def set_implicit_damping(m: Model, enabled: bool):
 
 def set_implicit_friction_damping(m: Model, enabled: bool):
     m.opt.implicit_friction_damping = enabled
+
+
+def set_linearly_implicit_fibers(m: Model, enabled: bool):
+    """ Linearly implicit compliant-fiber update in adaptive Euler (DGF contraction curves only) """
+    m.opt.linearly_implicit_fibers = enabled
 
 
 def set_activation_type(m: Model, activation_type: ActivationType):

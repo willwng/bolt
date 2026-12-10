@@ -113,7 +113,9 @@ def _rk_perturb_state(m: Model, d: Data, scale: float, t0: IntegratorStateScratc
         launch(
             common._next_muscle_state,
             dim=(d.nworld, m.nmuscle),
-            inputs=[m.muscle_metadata, d.integration_done, m_state_t0, d.m_state_dot, d.actual_step_size, scale],
+            inputs=[m.muscle_metadata, d.integration_done, m_state_t0, d.m_state_dot, d.actual_step_size,
+                    m_act_t0, d.m_act_dot, d.muscle_velocity, d.muscle_length_info, d.muscle_velocity_info,
+                    scale, False],  # explicit fiber update (the linearly implicit one is adaptive Euler only)
             outputs=[d.m_state],
         )
 
