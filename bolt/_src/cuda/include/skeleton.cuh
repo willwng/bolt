@@ -7,7 +7,8 @@
 // Include after the generated model header, which defines namespace model: the sizes (NB, NQ, NV, NLEV, NFN, NCST,
 // NSCR, WPB), the level offsets LEV_OFF (bodies are numbered level by level), and the per-body tables PARENT, TYPE,
 // QADR, DADR, NDOF, CST, FREE_ON_GROUND, children lists (ABA: the Model's body_children; SUB: by parent id, including
-// the roots under ground), and the function counts.
+// the roots under ground), the function counts, and the coordinate couplers' (NCPL, their functions the last NCPL)
+// coordinates' and dofs' addresses CPL_INDEP_Q, CPL_INDEP_D, CPL_DEP_Q, CPL_DEP_D.
 #pragma once
 
 #include <type_traits>
@@ -19,10 +20,10 @@ namespace bolt {
 
 // Kinematics arguments: Model tables and Data fields, in the order args.py packs them
 struct KinArgs {
-    // Data in
+    // Data in (out: the projection's dependent coordinates and speeds)
     const bool* integration_done;
-    const float* qpos;
-    const float* qvel;
+    float* qpos;
+    float* qvel;
     // Model: custom-joint functions
     const int* linear_fn_adr;
     const int* linear_fn_qpos_adr;
@@ -72,6 +73,8 @@ struct KinArgs {
     spatial_vector* mob_coriolis_acc;
     spatial_vector* body_total_coriolis_acc;
     spatial_vector* body_total_centrifugal_force;
+    // Model: coordinate couplers (the projection's)
+    const float* coupler_scale;
 };
 
 // Dynamics arguments
@@ -97,6 +100,10 @@ struct DynArgs {
     spatial_vector* body_articulated_centrifugal_force;
     float* qacc;
     spatial_vector* body_A_GB;
+    // Coordinate couplers: Data in, Model
+    const float* qvel;
+    const vec3* cst_fn_output;
+    const float* coupler_scale;
 };
 
 // Loops over the tree levels, root to tips (for_levels) or tips to root (for_levels_down), calling f(l) with the
@@ -160,24 +167,35 @@ struct KinShared {
 // parallel and the parent only adds them up (the same operations as the per-stage kernels, where the parent shifts
 // each child)
 struct DynShared {
+    static constexpr int NCPL = model::NCPL > 0 ? model::NCPL : 1;
     spatial_vector H[model::NV];
     float ufrc[model::NV];
     spatial_vector G[model::NV];
     spatial_vector DI[model::NV];
     float qacc[model::NV];
-    ArticulatedInertia PPlus_shifted[model::NB];
+    // The P+ until the inertias are done, then the coordinate couplers' solves (dyn_world): for each coupler k,
+    // Y_k = M^-1 G^T e_k and its body accelerations A_k, then each coupler's scale f'(q_indep) and the multipliers
+    union {
+        ArticulatedInertia PPlus_shifted[model::NB];
+        struct {
+            spatial_vector A[NCPL][model::NB];
+            float Y[NCPL][model::NV];
+            float scale_df[NCPL];
+            float lambda[NCPL];
+        } cpl;
+    };
     spatial_vector zPlus_shifted[model::NB];
     spatial_vector A[model::NB];
 };
 
 // Evaluates every function (custom joints, moving sites, couplers), lanes strided over each kind, keeping the
-// custom-joint ones in shared memory and, if OBS, writing them all to cst_fn_output.
-// custom_joints.evaluate_cst_functions
+// custom-joint ones in shared memory and writing the couplers' (the projection and the dynamics read them) and, if
+// OBS, all the others to cst_fn_output. custom_joints.evaluate_cst_functions
 template <bool OBS> __device__ inline void eval_functions(const KinArgs& a, int w, int lane, KinShared& s) {
     const float* q = a.qpos + w * model::NQ;
     vec3* out = a.cst_fn_output + w * model::NFN;
     auto put = [&](int fid, const vec3& v) {
-        if (OBS) out[fid] = v;
+        if (OBS || (model::NCPL > 0 && fid >= model::NFN - model::NCPL)) out[fid] = v;
         if (fid < model::NCST * 6) s.fn[fid] = v;
     };
     for (int i = lane; i < model::NLINFN; i += 32) {
@@ -191,6 +209,19 @@ template <bool OBS> __device__ inline void eval_functions(const KinArgs& a, int 
     for (int i = lane; i < model::NSPLINEFN; i += 32)
         put(a.spline_fn_adr[i], eval_spline(a.spline_fn_xy_y2s + a.spline_fn_xys_adr[i], a.spline_fn_xys_num[i],
                                             q[a.spline_fn_qpos_adr[i]]));
+}
+
+// constraints.project: q_dep = scale f(q_indep), u_dep = scale f'(q_indep) u_indep, from the couplers' functions
+// (eval_functions wrote them), lanes strided over the couplers. No coupler's independent coordinate is another's
+// dependent one (create_model.pack_couplers), so the order doesn't matter
+__device__ inline void project(const KinArgs& a, int w, int lane) {
+    float* u = a.qvel + w * model::NV;
+    for (int k = lane; k < model::NCPL; k += 32) {
+        const vec3 fn = a.cst_fn_output[w * model::NFN + model::NFN - model::NCPL + k];
+        const float scale = a.coupler_scale[k];
+        a.qpos[w * model::NQ + model::CPL_DEP_Q[k]] = scale * fn[0];
+        u[model::CPL_DEP_D[k]] = scale * fn[1] * u[model::CPL_INDEP_D[k]];
+    }
 }
 
 // Per-lane position state the velocity stage reuses (the Jacobians are in shared memory)
@@ -211,11 +242,19 @@ __device__ inline void load_custom_axes(const KinArgs& a, int cid, CustomAxes& c
 }
 
 // realize_position's skeleton kernels: evaluate_cst_functions, prepare_cst_joint, calc_mobilizer_X_FM,
-// calc_body_transforms, joint_velocity_jacobian, joint_independent_kinematics, com_pos (OBS: see kin_kernel)
-template <bool OBS> __device__ inline void kin_position(const KinArgs& a, int w, int b, KinShared& s, BodyPos& bp) {
+// calc_body_transforms, joint_velocity_jacobian, joint_independent_kinematics, com_pos (OBS: see kin_kernel).
+// PROJECT: realize_position's project onto the coordinate couplers, then the functions of the projected coordinates
+template <bool OBS, bool PROJECT>
+__device__ inline void kin_position(const KinArgs& a, int w, int b, KinShared& s, BodyPos& bp) {
     const int lane = b;
     eval_functions<OBS>(a, w, lane, s);
     __syncwarp();
+    if constexpr (PROJECT && model::NCPL > 0) {
+        project(a, w, lane);
+        __syncwarp();
+        eval_functions<OBS>(a, w, lane, s);
+        __syncwarp();
+    }
 
     const bool active = b < model::NB;
     const int lev = active ? model::LEVEL[b] : -1;
@@ -468,21 +507,22 @@ __device__ inline void kin_velocity(const KinArgs& a, int w, int b, KinShared& s
 
 // The kinematics of a world (lane b: body b, s: the world's shared memory): realize_position's and
 // realize_velocity's skeleton kernels
-template <bool OBS> __device__ inline void kin_world(const KinArgs& a, int w, int b, KinShared& s) {
+template <bool OBS, bool PROJECT> __device__ inline void kin_world(const KinArgs& a, int w, int b, KinShared& s) {
     BodyPos bp;
-    kin_position<OBS>(a, w, b, s, bp);
+    kin_position<OBS, PROJECT>(a, w, b, s, bp);
     __syncwarp();
     kin_velocity<OBS>(a, w, b, s, bp);
 }
 
 // OBS: every output. Otherwise (the substeps) only what the later stages read: qdot (muscles), mob_X_GB and
-// body_V_GB (forces), mob_H, mob_phi, body_Mk_G, mob_coriolis_acc and body_gyro_force (dynamics)
-template <bool OBS> __device__ inline void kin_kernel(const KinArgs& a, int nworld) {
+// body_V_GB (forces), mob_H, mob_phi, body_Mk_G, mob_coriolis_acc, body_gyro_force and the couplers' cst_fn_output
+// (dynamics). PROJECT: first projects qpos and qvel onto the coordinate couplers (kin_position)
+template <bool OBS, bool PROJECT = false> __device__ inline void kin_kernel(const KinArgs& a, int nworld) {
     // Raw storage: the Warp types have constructors, which __shared__ variables can't run
     __shared__ __align__(16) unsigned char storage[sizeof(KinShared) * model::WPB];
     const int w = blockIdx.x * model::WPB + threadIdx.x / 32;
     if (w >= nworld || a.integration_done[w]) return;  // uniform per warp
-    kin_world<OBS>(a, w, threadIdx.x % 32, reinterpret_cast<KinShared*>(storage)[threadIdx.x / 32]);
+    kin_world<OBS, PROJECT>(a, w, threadIdx.x % 32, reinterpret_cast<KinShared*>(storage)[threadIdx.x / 32]);
 }
 
 // --- dynamics ---
@@ -556,9 +596,10 @@ __device__ inline void warp_copy(T* __restrict__ dst, const T* __restrict__ src,
 }
 
 // The articulated-body solve of a world (lane b: body b, s: the world's shared memory):
-// realize_articulated_body_inertia, then calc_udot's solve_udot. Writes qacc; with OBSERVE also the intermediates only
-// the user API and post-processing read (mob_G, mob_DI, body_articulated_centrifugal_force, body_A_GB), which the
-// substeps skip. With implicit damping (model::IMPLICIT_DAMPING, IMPLICIT_FRICTION_DAMPING): for a step of
+// realize_articulated_body_inertia, then calc_udot's solve_udot, then, with coordinate couplers,
+// constraints.constrain_accelerations. Writes qacc; with OBSERVE also the intermediates only the user API and
+// post-processing read (mob_G, mob_DI, body_articulated_centrifugal_force, body_A_GB), which the substeps skip. With
+// implicit damping (model::IMPLICIT_DAMPING, IMPLICIT_FRICTION_DAMPING): for a step of
 // implicit_step_scale * actual_step_size
 template <bool OBSERVE>
 __device__ inline void dyn_world(const DynArgs& a, int w, int b, DynShared& s, float implicit_step_scale) {
@@ -631,6 +672,86 @@ __device__ inline void dyn_world(const DynArgs& a, int w, int b, DynShared& s, f
             s.A[b] = outward_dispatch(ndof, APlus, eps, coriolis, H, G, DI, s.qacc + dadr);
         }
     });
+
+    if constexpr (model::NCPL > 0) {
+        // constraints.constrain_accelerations (the P+ are done: s.cpl is free). Y_k: the solve of the generalized
+        // force G^T e_k (1 on the dependent dof, -scale f'(q_indep) on the independent one) with no bias forces and the
+        // ground still, reusing G and DI
+        constexpr int NCPL = DynShared::NCPL;
+        const vec3* fn = a.cst_fn_output + w * model::NFN + model::NFN - NCPL;  // (the couplers' functions come last)
+        for (int k = b; k < NCPL; k += 32) s.cpl.scale_df[k] = a.coupler_scale[k] * fn[k][1];
+        if (b == 0) {
+#pragma unroll 1
+            for (int k = 0; k < NCPL; ++k) s.cpl.A[k][0] = spatial_vector();
+        }
+        __syncwarp();
+#pragma unroll 1
+        for (int k = 0; k < NCPL; ++k) {
+            const int dep = model::CPL_DEP_D[k], indep = model::CPL_INDEP_D[k];
+            float f[6];
+#pragma unroll
+            for (int i = 0; i < 6; ++i) f[i] = dadr + i == dep ? 1.0f : dadr + i == indep ? -s.cpl.scale_df[k] : 0.0f;
+            spatial_vector* A_k = s.cpl.A[k];
+            spatial_vector z_k, eps_k;
+            for_levels_down([&](int l) {
+                if (lev == l) {
+                    for (int c = child_begin; c < child_end; ++c)
+                        z_k = wp::add(z_k, s.zPlus_shifted[model::ABA_CHILDREN[c]]);
+                    s.zPlus_shifted[b] = multiply_phi(phi, inward_dispatch(ndof, z_k, f, H, G, eps_k));
+                }
+            });
+            for_levels(1, [&](int l) {
+                if (lev == l)
+                    A_k[b] = outward_dispatch(ndof, multiply_phi_transpose(phi, A_k[pid]), eps_k, spatial_vector(), H,
+                                              G, DI, s.cpl.Y[k] + dadr);
+            });
+        }
+        // (G Y) lambda = G udot_0 - b, the bias b = scale f''(q_indep) u_indep^2, by _coupler_solve's Gaussian
+        // elimination (G M^-1 G^T is symmetric positive definite: no pivoting), on one lane
+        if (b == 0) {
+            const float* u = a.qvel + w * model::NV;
+            float GY[NCPL][NCPL], rhs[NCPL];
+#pragma unroll
+            for (int k = 0; k < NCPL; ++k) {
+                const int dep = model::CPL_DEP_D[k], indep = model::CPL_INDEP_D[k];
+                const float sdf = s.cpl.scale_df[k];
+#pragma unroll
+                for (int j = 0; j < NCPL; ++j) GY[k][j] = s.cpl.Y[j][dep] - sdf * s.cpl.Y[j][indep];
+                rhs[k] = s.qacc[dep] - sdf * s.qacc[indep] - a.coupler_scale[k] * fn[k][2] * u[indep] * u[indep];
+            }
+#pragma unroll
+            for (int p = 0; p < NCPL; ++p)
+#pragma unroll
+                for (int r = p + 1; r < NCPL; ++r) {
+                    const float factor = GY[r][p] / GY[p][p];
+#pragma unroll
+                    for (int c = p; c < NCPL; ++c) GY[r][c] = GY[r][c] - factor * GY[p][c];
+                    rhs[r] = rhs[r] - factor * rhs[p];
+                }
+#pragma unroll
+            for (int p = NCPL - 1; p >= 0; --p) {
+                float x = rhs[p];
+#pragma unroll
+                for (int c = p + 1; c < NCPL; ++c) x -= GY[p][c] * rhs[c];
+                s.cpl.lambda[p] = rhs[p] = x / GY[p][p];
+            }
+        }
+        __syncwarp();
+        // udot = udot_0 - Y lambda, and likewise the bodies' accelerations
+        for (int i = b; i < model::NV; i += 32) {
+            float x = s.qacc[i];
+#pragma unroll 1
+            for (int k = 0; k < NCPL; ++k) x -= s.cpl.lambda[k] * s.cpl.Y[k][i];
+            s.qacc[i] = x;
+        }
+        if (OBSERVE && active) {
+            spatial_vector A = s.A[b];
+#pragma unroll 1
+            for (int k = 0; k < NCPL; ++k) A = wp::sub(A, wp::mul(s.cpl.lambda[k], s.cpl.A[k][b]));
+            s.A[b] = A;
+        }
+        __syncwarp();
+    }
     warp_copy<model::NV>(a.qacc + w * model::NV, s.qacc, b);
     if (OBSERVE) {
         warp_copy<model::NV>(a.mob_G + w * model::NV, s.G, b);

@@ -25,6 +25,7 @@ KIN = [
     ("d", "qdot"), ("d", "body_V_FM"), ("d", "body_V_PB_G"), ("d", "body_V_GB"), ("d", "mob_HDot_FM"),
     ("d", "mob_HDot"), ("d", "body_VD_PB_G"), ("d", "body_gyro_force"), ("d", "mob_coriolis_acc"),
     ("d", "body_total_coriolis_acc"), ("d", "body_total_centrifugal_force"),
+    ("m", "coupler_scale"),
 ]
 
 # bolt::MusArgs (include/muscle_kernel.cuh)
@@ -62,6 +63,7 @@ DYN = [
     ("d", "body_C_contact"),
     ("m", "dof_armature"), ("m", "dof_damping"),
     ("d", "mob_G"), ("d", "mob_DI"), ("d", "body_articulated_centrifugal_force"), ("d", "qacc"), ("d", "body_A_GB"),
+    ("d", "qvel"), ("d", "cst_fn_output"), ("m", "coupler_scale"),
 ]
 
 # bolt::IntArgs (include/integrator.cuh)

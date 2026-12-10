@@ -60,3 +60,38 @@ def stateful_contact_model(out_dir: str) -> str:
     with open(out_path, "w") as f:
         f.write(text)
     return out_path
+
+
+# Coordinate couplers on FN_PATH_MODEL's feet, the subtalar inversion following the ankle: a scaled linear coupler
+# on the right, a spline (curved: the accelerations' bias term) on the left
+_COUPLERS = [
+    ("ankle_angle_r", "subtalar_angle_r", "<LinearFunction><coefficients> -0.4 0.05</coefficients></LinearFunction>",
+     0.5),
+    ("ankle_angle_l", "subtalar_angle_l",
+     "<SimmSpline><x>-1.2 -0.6 0 0.4 0.9</x><y>0.25 0.08 0 -0.06 0.05</y></SimmSpline>", 1.0),
+]
+_COUPLER = """
+                <CoordinateCouplerConstraint name="{dependent}_coupler">
+                    <coupled_coordinates_function>{function}</coupled_coordinates_function>
+                    <independent_coordinate_names>{independent}</independent_coordinate_names>
+                    <dependent_coordinate_name>{dependent}</dependent_coordinate_name>
+                    <scale_factor>{scale}</scale_factor>
+                </CoordinateCouplerConstraint>"""
+
+
+def coupled_model(out_dir: str) -> str:
+    """
+    Writes a copy of FN_PATH_MODEL (so FN_PATH_FILE applies) with CoordinateCouplerConstraints on the feet (_COUPLERS:
+    (independent, dependent, function, scale)). Returns the path
+    """
+    couplers = "".join(_COUPLER.format(independent=i, dependent=dep, function=f, scale=s) for i, dep, f, s in _COUPLERS)
+    with open(model_path(FN_PATH_MODEL)) as f:
+        text = f.read()
+    empty = "<ConstraintSet name=\"constraintset\">\n            <objects/>"
+    assert text.count(empty) == 1
+    text = text.replace(empty, f"<ConstraintSet name=\"constraintset\">\n            <objects>{couplers}\n"
+                               f"            </objects>")
+    out_path = os.path.join(out_dir, f"{FN_PATH_MODEL}_couplers.osim")
+    with open(out_path, "w") as f:
+        f.write(text)
+    return out_path

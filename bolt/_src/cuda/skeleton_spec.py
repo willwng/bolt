@@ -1,9 +1,10 @@
 """
 The static description of a model's skeleton that the fused kernels are generated from: the tree's topology (levels,
-parents, children), each mobilizer's type and addresses and the function counts.
-Numerical parameters (transforms, masses, function coefficients, ...) are not baked in: the kernels read them from the
-Model's arrays, so editing them after loading still takes effect, and the options are kernel arguments, except implicit
-damping (m.opt.implicit_damping, implicit_friction_damping), which selects the dynamics' code.
+parents, children), each mobilizer's type and addresses, the function counts and the coordinate couplers' coordinates.
+Numerical parameters (transforms, masses, function coefficients, coupler scales, ...) are not baked in: the kernels
+read them from the Model's arrays, so editing them after loading still takes effect, and the options are kernel
+arguments, except implicit damping (m.opt.implicit_damping, implicit_friction_damping), which selects the dynamics'
+code.
 """
 
 from __future__ import annotations
@@ -50,6 +51,12 @@ class SkeletonSpec:
     ground_self_parent: bool
     implicit_damping: bool  # h dof_damping on D's diagonal
     implicit_friction_damping: bool  # h body_C_contact in the articulated inertias
+    # The coordinate couplers' functions (the last ones, create_model.pack_couplers) and coordinates
+    ncoupler: int
+    coupler_indep_qpos: tuple
+    coupler_indep_dof: tuple
+    coupler_dep_qpos: tuple
+    coupler_dep_dof: tuple
     worlds_per_block: int = WORLDS_PER_BLOCK
 
     def key(self) -> str:
@@ -99,6 +106,9 @@ def spec_from_model(m, d) -> SkeletonSpec:
         sub_children += [c for c in range(1, nb) if parent[c] == b]
         sub_adr.append(len(sub_children))
 
+    coupler_fn = m.coupler_fnadr.numpy().tolist() if m.ncoupler else []
+    assert coupler_fn == list(range(m.nfunctions - m.ncoupler, m.nfunctions)), "the couplers' functions come last"
+
     free_on_ground = [bool(parent[b] == 0 and mob_type[b] == MobilizerType.FREE and b > 0) for b in range(nb)]
 
     return SkeletonSpec(
@@ -119,7 +129,16 @@ def spec_from_model(m, d) -> SkeletonSpec:
         ground_self_parent=bool(parent[0] == 0),
         implicit_damping=bool(m.opt.implicit_damping),
         implicit_friction_damping=bool(m.opt.implicit_friction_damping),
+        ncoupler=m.ncoupler,
+        coupler_indep_qpos=_ints(m.coupler_indep_qposadr, m.ncoupler),
+        coupler_indep_dof=_ints(m.coupler_indep_dofadr, m.ncoupler),
+        coupler_dep_qpos=_ints(m.coupler_dep_qposadr, m.ncoupler),
+        coupler_dep_dof=_ints(m.coupler_dep_dofadr, m.ncoupler),
     )
+
+
+def _ints(a, n: int) -> tuple:
+    return tuple(int(x) for x in a.numpy()) if n else ()
 
 
 def _bool(v: bool) -> str:
@@ -150,6 +169,7 @@ def generate_source(spec: SkeletonSpec) -> str:
         f"constexpr bool GROUND_SELF_PARENT = {_bool(s.ground_self_parent)};",
         f"constexpr bool IMPLICIT_DAMPING = {_bool(s.implicit_damping)}, "
         f"IMPLICIT_FRICTION_DAMPING = {_bool(s.implicit_friction_damping)};",
+        f"constexpr int NCPL = {s.ncoupler};",
         f"constexpr int LEV_OFF[{len(s.lev_off)}] = {{{', '.join(map(str, s.lev_off))}}};",
         _arr("int", "LEVEL", [next(l for l in range(len(s.lev_off) - 1) if s.lev_off[l] <= b < s.lev_off[l + 1])
                               for b in range(s.nbody)]),
@@ -165,6 +185,10 @@ def generate_source(spec: SkeletonSpec) -> str:
         _arr("int", "ABA_CHILDREN", s.aba_children),
         _arr("int", "SUB_ADR", s.sub_adr),
         _arr("int", "SUB_CHILDREN", s.sub_children),
+        _arr("int", "CPL_INDEP_Q", s.coupler_indep_qpos),
+        _arr("int", "CPL_INDEP_D", s.coupler_indep_dof),
+        _arr("int", "CPL_DEP_Q", s.coupler_dep_qpos),
+        _arr("int", "CPL_DEP_D", s.coupler_dep_dof),
         "}  // namespace model",
         "#include \"skeleton.cuh\"",
     ]

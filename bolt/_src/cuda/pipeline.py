@@ -80,6 +80,13 @@ extern "C" __global__ void bolt_step_done(const __grid_constant__ bolt::IntArgs 
 }
 extern "C" __global__ void bolt_attempt_scratch_size(int* out) { out[0] = sizeof(bolt::AttemptScratch); }
 """
+# The kinematics projecting onto the coordinate couplers first (models with couplers only)
+_PROJECT_ENTRY_POINTS = """
+BOLT_STAGE(model) bolt_kin_proj(const __grid_constant__ bolt::KinArgs a, int n) { bolt::kin_kernel<true, true>(a, n); }
+BOLT_STAGE(model) bolt_kin_dyn_proj(const __grid_constant__ bolt::KinArgs a, int n) {
+    bolt::kin_kernel<false, true>(a, n);
+}
+"""
 
 
 def stage_problems(m, d) -> list[str]:
@@ -93,8 +100,6 @@ def check_supported(m, d) -> list[str]:
     out = stage_problems(m, d)
     if m.opt.integrator != IntegratorType.EULER_ADAPTIVE:
         out.append(f"integrator {IntegratorType(m.opt.integrator).name} (only EULER_ADAPTIVE)")
-    if m.ncoupler:
-        out.append("coordinate couplers")
     return sorted(set(out))
 
 
@@ -108,13 +113,19 @@ class FusedPipeline:
         self.skeleton = skeleton_spec.spec_from_model(m, d)
         self.muscle = muscle_spec.spec_from_model(m, d)
         self.force = force_spec.spec_from_model(m, d)
+        couplers = self.skeleton.ncoupler > 0
         source = "\n".join([skeleton_spec.generate_source(self.skeleton), muscle_spec.generate_source(self.muscle),
-                            force_spec.generate_source(self.force), "#include \"integrator.cuh\"", _ENTRY_POINTS])
+                            force_spec.generate_source(self.force), "#include \"integrator.cuh\"", _ENTRY_POINTS] +
+                           ([_PROJECT_ENTRY_POINTS] if couplers else []))
         key = hashlib.sha256(source.encode()).hexdigest()[:16]
         self.device = d.qpos.device
         module = driver.Module(build.compile_cubin(source, self.device, f"pipeline_{key}"), self.device)
         stage = (ARG_STRUCT, ARG_INT)
-        self._kin = {True: module.kernel("bolt_kin", stage), False: module.kernel("bolt_kin_dyn", stage)}
+        # By (observations, project). Without couplers there is nothing to project onto, so project=True takes the
+        # kernels that don't (the projecting ones are only generated for models with couplers)
+        kin = {(True, False): "bolt_kin", (False, False): "bolt_kin_dyn", (True, True): "bolt_kin_proj",
+               (False, True): "bolt_kin_dyn_proj"}
+        self._kin = {(obs, proj): module.kernel(kin[obs, proj and couplers], stage) for obs, proj in kin}
         dyn = stage + (ARG_FLOAT,)
         self._dyn = {False: module.kernel("bolt_dyn", dyn), True: module.kernel("bolt_dyn_obs", dyn)}
         self._muscles = {(True, True): module.kernel("bolt_muscles", stage),
@@ -145,12 +156,14 @@ class FusedPipeline:
     def _launch(kernel, worlds_per_block: int, d, *extra):
         kernel.launch((d.nworld + worlds_per_block - 1) // worlds_per_block, 32 * worlds_per_block, list(extra))
 
-    def kinematics(self, m, d, observations: bool = True):
+    def kinematics(self, m, d, observations: bool = True, project: bool = False):
         """
         realize_position's and realize_velocity's skeleton kernels (not the sites, geoms or collision).
-        observations=False: only the outputs the later stages read (see bolt::kin_kernel)
+        observations=False: only the outputs the later stages read (see bolt::kin_kernel). project: first puts qpos and
+        qvel back on the coordinate couplers (realize_position's project)
         """
-        self._launch(self._kin[observations], self.skeleton.worlds_per_block, d, args.pack(args.KIN, m, d), d.nworld)
+        self._launch(self._kin[observations, project], self.skeleton.worlds_per_block, d, args.pack(args.KIN, m, d),
+                     d.nworld)
 
     def muscles(self, m, d, dynamics: bool = True, observations: bool = True):
         """
@@ -184,21 +197,21 @@ class FusedPipeline:
 
     # --- the pipeline ---
 
-    def fwd(self, m, d, observe: bool = True, implicit_step_scale: float = 1.0):
+    def fwd(self, m, d, observe: bool = True, implicit_step_scale: float = 1.0, project: bool = False):
         """ forward.fwd. observe=False (the substeps): only what the dynamics read; see observe() """
         actuators.activation_dynamics(m, d)
-        self._fwd_stages(m, d, observe, implicit_step_scale)
+        self._fwd_stages(m, d, observe, implicit_step_scale, project=project)
         if observe:
             self._observe_world(m, d)
 
     def _fwd_stages(self, m, d, observe: bool = False, implicit_step_scale: float = 1.0,
-                    observe_dynamics: bool | None = None):
+                    observe_dynamics: bool | None = None, project: bool = False):
         """
         fwd's stage kernels, without the actuators' activation dynamics (the attempt kernels do them). observe=False
         (the substeps): each stage writes only what the later stages and the integrator read. observe_dynamics: the
-        dynamics' observations (default: observe)
+        dynamics' observations (default: observe). project: onto the coordinate couplers first
         """
-        self.kinematics(m, d, observations=observe)
+        self.kinematics(m, d, observations=observe, project=project)
         self.muscles(m, d, dynamics=True, observations=observe)
         self.forces(m, d)
         self.dynamics(m, d, observe if observe_dynamics is None else observe_dynamics, implicit_step_scale)
@@ -255,9 +268,10 @@ class FusedPipeline:
         self._fwd_stages(m, d, implicit_step_scale=0.5)  # the mid-point
         self._post.launch(int_grid, _INT_BLOCK,
                           [int_args, args.IntOptions.from_model(m), self._attempt_scratch, d.nintegrating, n])
-        # The derivatives for the next attempt (or step). With implicit damping, also the dynamics' observations, which
-        # depend on the world's last step: observe() can't recompute them (the worlds done early have no step size)
-        self._fwd_stages(m, d, observe_dynamics=self.implicit)
+        # The derivatives for the next attempt (or step), after projecting the state onto the coordinate couplers. With
+        # implicit damping, also the dynamics' observations, which depend on the world's last step: observe() can't
+        # recompute them (the worlds done early have no step size)
+        self._fwd_stages(m, d, observe_dynamics=self.implicit, project=True)
 
 
 def build_stages(m, d) -> FusedPipeline:

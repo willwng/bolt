@@ -16,9 +16,11 @@ import warp as wp
 import bolt
 from bolt._src.contact import stateful_contacts
 from bolt._src.cuda import pipeline
+from bolt._src.kinematics import custom_joints
 from bolt._src.pipeline import forward
 from bolt._src.pipeline import step as step_mod
-from models import FN_PATH_FILE, FN_PATH_MODEL, STANDING_PELVIS_HEIGHT, model_path, stateful_contact_model
+from models import FN_PATH_FILE, FN_PATH_MODEL, STANDING_PELVIS_HEIGHT, coupled_model, model_path, \
+    stateful_contact_model
 
 N_WORLDS = 16
 # Relative to each field's largest magnitude. The fused kernels sum in other orders than the reference's atomics, and
@@ -151,11 +153,44 @@ def _restore(d, snapshot: dict):
         getattr(d, k).assign(v)
 
 
-def _realized(lr, outputs: list[str], implicit_step_scale: float = 1.0):
+@pytest.fixture(scope="module")
+def couplers_path(tmp_path_factory) -> str:
+    """ FN_PATH_MODEL with coordinate couplers on the feet """
+    return coupled_model(str(tmp_path_factory.mktemp("couplers")))
+
+
+def _coupler_residuals(m, d) -> tuple[np.ndarray, np.ndarray]:
+    """
+    The couplers' position and velocity errors q_dep - scale f(q_indep), u_dep - scale f'(q_indep) u_indep (nworld,
+    ncoupler), f by the Warp functions of the state
+    """
+    custom_joints.evaluate_cst_functions(m, d)
+    fn = d.cst_fn_output.numpy()[:, m.coupler_fnadr.numpy()].astype(np.float64)
+    scale = m.coupler_scale.numpy()
+    q, u = d.qpos.numpy().astype(np.float64), d.qvel.numpy().astype(np.float64)
+    pos = q[:, m.coupler_dep_qposadr.numpy()] - scale * fn[..., 0]
+    vel = u[:, m.coupler_dep_dofadr.numpy()] - scale * fn[..., 1] * u[:, m.coupler_indep_dofadr.numpy()]
+    return pos, vel
+
+
+def _off_couplers(m, d, seed: int):
+    """ Moves the coupled coordinates and speeds off the couplers (the projection's input) """
+    rng = np.random.default_rng(seed)
+    q, u = d.qpos.numpy(), d.qvel.numpy()
+    q[:, m.coupler_dep_qposadr.numpy()] += 0.1 * rng.standard_normal((d.nworld, m.ncoupler))
+    u[:, m.coupler_dep_dofadr.numpy()] += rng.standard_normal((d.nworld, m.ncoupler))
+    d.qpos.assign(q)
+    d.qvel.assign(u)
+    pos, vel = _coupler_residuals(m, d)
+    assert np.abs(pos).min() > 1e-4 and np.abs(vel).min() > 1e-3, "the test needs the state off the couplers"
+
+
+def _realized(lr, outputs: list[str], implicit_step_scale: float = 1.0, project: bool = False):
     """
     Realizes state 1 by the Warp fwd, then sets outputs to state 2's values. Returns the reference: state 1's Data
-    outputs and contact count (flattened, _flat), and its fiber velocity solve's residual. Checks that state 1 engages
-    the stateful contacts, if any
+    outputs, qpos, qvel and contact count (flattened, _flat), and its fiber velocity solve's residual. Checks that
+    state 1 engages the stateful contacts, if any. project: state 1 starts off the couplers, the Warp fwd projects it,
+    and qpos and qvel are set back to the unprojected state
     """
     m, d = lr.model, lr.data
     m.opt.fused = False
@@ -163,13 +198,17 @@ def _realized(lr, outputs: list[str], implicit_step_scale: float = 1.0):
     forward.fwd(m, d, implicit_step_scale)
     other = {f: getattr(d, f).numpy().copy() for f in outputs}
     _set_state(lr, seed=1)
-    forward.fwd(m, d, implicit_step_scale)
-    ref = {f: _flat(getattr(d, f)) for f in outputs + ["nacon"]}
+    if project:
+        _off_couplers(m, d, seed=1)
+    unprojected = {f: getattr(d, f).numpy().copy() for f in ("qpos", "qvel")}
+    forward.fwd(m, d, implicit_step_scale, project=project)
+    ref = {f: _flat(getattr(d, f)) for f in outputs + ["qpos", "qvel", "nacon"]}
     residual = _residual(m, d.muscle_dynamics_info)
     if m.nstlcontact:
         _check_stateful_contacts_push(m, d)
     for f in outputs:
         getattr(d, f).assign(other[f])
+    _restore(d, unprojected)
     m.opt.fused = True
     return ref, residual
 
@@ -259,6 +298,71 @@ def test_dynamics(explicit_gravity):
     _check(d, ref, DYNAMICS)
 
 
+# --- coordinate couplers ---
+
+# What the substeps' kinematics write (bolt::kin_kernel<false>), but the couplers' cst_fn_output (see
+# _check_coupler_functions)
+KINEMATICS_SUBSTEP = ["qdot", "mob_X_GB", "body_V_GB", "mob_H", "mob_phi", "body_Mk_G", "mob_coriolis_acc",
+                      "body_gyro_force"]
+
+
+def _check_coupler_functions(m, d, ref: dict):
+    """ The couplers' cst_fn_output, which the substeps' kinematics write too (the dynamics read them) """
+    cols = (3 * m.coupler_fnadr.numpy()[:, None] + np.arange(3)).ravel()
+    x, r = _flat(d.cst_fn_output)[:, cols], ref["cst_fn_output"][:, cols]
+    assert np.abs(x - r).max() <= RTOL * np.abs(r).max(), "the couplers' functions"
+
+
+@pytest.mark.parametrize("observations", [True, False], ids=["observations", "substep"])
+def test_kinematics_projects(observations, couplers_path):
+    """
+    From a state off the couplers, the projecting kinematics put qpos and qvel back on them, then realize the
+    projected state, like the Warp realize_position(project=True)
+    """
+    lr = _load(path=couplers_path)
+    m, d = lr.model, lr.data
+    ref, _ = _realized(lr, KINEMATICS, project=True)
+    pipeline.get(m, d).kinematics(m, d, observations=observations, project=True)
+    _check(d, ref, ["qpos", "qvel"] + (KINEMATICS if observations else KINEMATICS_SUBSTEP))
+    _check_coupler_functions(m, d, ref)
+    pos, vel = _coupler_residuals(m, d)
+    assert np.abs(pos).max() < 1e-6 and np.abs(vel).max() < 1e-5
+
+
+def _acceleration_residual(m, d) -> np.ndarray:
+    """
+    The couplers' acceleration errors udot_dep - scale (f' udot_indep + f'' u_indep^2) (nworld, ncoupler), relative to
+    the largest term, f from cst_fn_output
+    """
+    fn = d.cst_fn_output.numpy()[:, m.coupler_fnadr.numpy()].astype(np.float64)
+    scale = m.coupler_scale.numpy()
+    a, u = d.qacc.numpy().astype(np.float64), d.qvel.numpy().astype(np.float64)
+    dep, indep = m.coupler_dep_dofadr.numpy(), m.coupler_indep_dofadr.numpy()
+    terms = [a[:, dep], scale * fn[..., 1] * a[:, indep], scale * fn[..., 2] * u[:, indep] ** 2]
+    return np.abs(terms[0] - terms[1] - terms[2]) / np.max(np.abs(terms), axis=0)
+
+
+@pytest.mark.parametrize("implicit", [None] + IMPLICIT)
+def test_dynamics_couplers(implicit, couplers_path):
+    """
+    The constrained accelerations (and body accelerations), with and without implicit damping. The substeps' dynamics
+    write qacc only
+    """
+    lr = _load(path=couplers_path, implicit=implicit)
+    m, d = lr.model, lr.data
+    scale = 0.5 if implicit else 1.0
+    ref, _ = _realized(lr, DYNAMICS, implicit_step_scale=scale)
+    other = {f: _flat(getattr(d, f)) for f in DYNAMICS}
+    stages = pipeline.get(m, d)
+    stages.dynamics(m, d, observe=False, implicit_step_scale=scale)
+    _check(d, ref, ["qacc"])
+    _check(d, other, ["mob_G", "mob_DI", "body_articulated_centrifugal_force", "body_A_GB"])
+    stages.dynamics(m, d, implicit_step_scale=scale)
+    _check(d, ref, DYNAMICS)
+    # The constraints hold, to float32's cancellation in the solve (Warp's accelerations: up to 8e-5, the fused 5e-5)
+    assert _acceleration_residual(m, d).max() < 1e-3
+
+
 def test_stages_skip_done_worlds():
     """ The worlds done integrating keep their values """
     lr = _load()
@@ -280,15 +384,25 @@ def test_stages_skip_done_worlds():
 
 # --- the pipeline ---
 
-@pytest.mark.parametrize("stateful", [False, True], ids=["model", "stateful-contacts"])
-def test_fwd_matches_warp(stateful, request):
-    lr = _load(path=request.getfixturevalue("stateful_contacts_path") if stateful else None)
+def _case_path(case: str, request) -> str | None:
+    """ The model of a test case: FN_PATH_MODEL, or its copy with stateful contacts or couplers """
+    for prefix, fixture in (("stateful-contacts", "stateful_contacts_path"), ("couplers", "couplers_path")):
+        if case.startswith(prefix):
+            return request.getfixturevalue(fixture)
+    return None
+
+
+@pytest.mark.parametrize("case", ["model", "stateful-contacts", "couplers", "couplers-projected"])
+def test_fwd_matches_warp(case, request):
+    """ couplers-projected: from a state off the couplers, fwd(project=True) """
+    stateful, project = case == "stateful-contacts", case == "couplers-projected"
+    lr = _load(path=_case_path(case, request))
     m, d = lr.model, lr.data
     fields = KINEMATICS + MUSCLE_DYNAMICS + MUSCLE_OBSERVATIONS + (STATEFUL_FORCES if stateful else FORCES) + \
         DYNAMICS + WORLD_OBSERVATIONS
-    ref, ref_residual = _realized(lr, fields)
-    forward.fwd(m, d)
-    _check(d, ref, fields)
+    ref, ref_residual = _realized(lr, fields, project=project)
+    forward.fwd(m, d, project=project)
+    _check(d, ref, fields + ["qpos", "qvel"])
     _check_solve(m, _residual(m, d.muscle_dynamics_info), ref_residual)
     np.testing.assert_array_equal(_flat(d.nacon), ref["nacon"])
 
@@ -358,8 +472,17 @@ def _steps(m, d, fused: bool, n: int = 1, dt: float = 0.01) -> dict:
     return {"attempts": attempts, **{f: getattr(d, f).numpy().copy() for f in fields}}
 
 
-# Each case on its own: the model, the model with stateful contacts, and each implicit damping option
-STEP_CASES = ["model", "stateful-contacts"] + IMPLICIT
+# Each case on its own: the model, the model with stateful contacts, each implicit damping option, and the model with
+# couplers, alone and with implicit damping
+STEP_CASES = ["model", "stateful-contacts"] + IMPLICIT + ["couplers", "couplers-implicit_damping"]
+
+
+def _check_on_couplers(m, d, s0: dict):
+    """ The state is on the couplers, and their independent coordinates moved (the projection did something) """
+    pos, vel = _coupler_residuals(m, d)
+    assert np.abs(pos).max() < 1e-6 and np.abs(vel).max() < 1e-5, "off the couplers"
+    indep = m.coupler_indep_qposadr.numpy()
+    assert np.abs(d.qpos.numpy()[:, indep] - s0["qpos"][:, indep]).max() > 1e-4
 
 
 @pytest.mark.parametrize("case", STEP_CASES)
@@ -372,10 +495,10 @@ def test_step_matches_integrate_adaptive(case, request):
     function of the anchors' speeds over the last half step (settle velocity 1 cm/s), so last-bit differences flip a
     few K entirely: over 12 runs, the fused step's K differ from integrate_adaptive's by more than 0.05 in up to 0.4% of
     the contacts (by up to 1), as two runs of integrate_adaptive do (its atomics summing in other orders). Hence K
-    within 0.05 but for a few contacts
+    within 0.05 but for a few contacts. With couplers, the steps keep the state on them
     """
-    stateful, implicit = case == "stateful-contacts", case if case in IMPLICIT else None
-    m, d = _step_model(request.getfixturevalue("stateful_contacts_path") if stateful else None, implicit)
+    stateful, implicit = case == "stateful-contacts", case.removeprefix("couplers-")
+    m, d = _step_model(_case_path(case, request), implicit if implicit in IMPLICIT else None)
     s0 = {f: getattr(d, f).numpy().copy() for f in STEP_STATE + (["stl_contact_state"] if stateful else [])}
     if stateful:
         _check_stateful_contacts_push(m, d)
@@ -392,6 +515,8 @@ def test_step_matches_integrate_adaptive(case, request):
         assert err < 1e-3, f"stateful contact anchor relative difference {err:.2e}"
         off = (np.abs(x[..., 0] - r[..., 0]) > 0.05).mean()
         assert off < 0.02, f"stateful contact sliding states off by more than 0.05: {off:.1%}"
+    if m.ncoupler:
+        _check_on_couplers(m, d, s0)
 
 
 @pytest.mark.parametrize("implicit", [None] + IMPLICIT)
@@ -409,13 +534,14 @@ def test_step_many_steps(implicit):
     assert abs(counts[True] / counts[False] - 1.0) < 0.05
 
 
-@pytest.mark.parametrize("stateful", [False, True], ids=["model", "stateful-contacts"])
-def test_step_leaves_state_realized(stateful, request):
+@pytest.mark.parametrize("case", ["model", "stateful-contacts", "couplers"])
+def test_step_leaves_state_realized(case, request):
     """
     The step's derivatives and observations are those of a Warp fwd of its final state (the observations by the
-    observation pass, after substeps that skipped them)
+    observation pass, after substeps that skipped them). With couplers, the state is on them: the fwd projects nothing
     """
-    m, d = _step_model(request.getfixturevalue("stateful_contacts_path") if stateful else None)
+    stateful = case == "stateful-contacts"
+    m, d = _step_model(_case_path(case, request))
     _steps(m, d, fused=True)
     fields = MUSCLE_DYNAMICS + MUSCLE_OBSERVATIONS + (STATEFUL_FORCES if stateful else FORCES) + DYNAMICS + \
         WORLD_OBSERVATIONS + ["mob_X_GB", "body_V_GB"]
@@ -432,9 +558,10 @@ def test_step_leaves_state_realized(stateful, request):
     _check_solve(m, stepped_residual, _residual(m, d.muscle_dynamics_info))
 
 
-def test_step_in_graph():
+@pytest.mark.parametrize("case", ["model", "couplers"])
+def test_step_in_graph(case, request):
     """ The fused step captures into a CUDA graph (its capture_while loop included) and replays like eager steps """
-    m, d = _step_model()
+    m, d = _step_model(_case_path(case, request))
     s0 = {f: getattr(d, f).numpy().copy() for f in STEP_STATE}
     eager = _steps(m, d, fused=True, n=3)
     _restore(d, s0)

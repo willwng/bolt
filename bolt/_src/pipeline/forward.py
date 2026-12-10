@@ -172,8 +172,8 @@ def realize_forces(m: Model, d: Data):
 @event_scope
 def fwd(m: Model, d: Data, implicit_step_scale: float = 1.0, project: bool = False):
     """ Forward dynamics. No integration. project puts the state back on the constraints first (after a step) """
-    if m.opt.fused:  # no couplers: project changes nothing
-        fused.get(m, d).fwd(m, d, implicit_step_scale=implicit_step_scale)
+    if m.opt.fused:
+        fused.get(m, d).fwd(m, d, implicit_step_scale=implicit_step_scale, project=project)
         return
     reset_forces(m, d)
     realize_position(m, d, run_reset=False, project=project)
