@@ -1,11 +1,13 @@
 // The fused adaptive Euler integrator: an attempt's bookkeeping as two kernels around the fused stages' fwd, one warp
 // per world. pre: the target time, saving y0, the full step to y1, the half step from y0; [fwd(0.5)]; post: the second
-// half step, the error, the step size, restore on rejection; [fwd]. Both end with the actuators' activation dynamics of
-// the state they leave (actuators._compute_activation_dot), so the attempt's fwd skips that kernel.
+// half step, the error, the step size, restore on rejection; [fwd]. With implicit damping, pre is split in three around
+// the dynamics of the full and the half step (attempt_pre's parts). pre and post end with the actuators' activation
+// dynamics of the state they leave (actuators._compute_activation_dot), so the attempt's fwd skips that kernel.
 // A world reaching the step's end is done from the next attempt on (its fwd still realizes the final state):
 // attempt_pre, or step_done after the last attempt, finishes it.
 // Mirrors integrate/euler_adaptive.py (attempt_adaptive_step), integrate/common.py (advance) and
-// integrate/adaptive_common.py (target time, error scales and norms, step size controller, restore, done).
+// integrate/adaptive_common.py (target time, error scales and norms, step size controller, restore, done). The
+// stateful contacts' states are saved and restored with the rest, but are not in the error norm.
 //
 // Each lane keeps its share of the world's state in registers (LaneState): an attempt kernel reads the state, the
 // derivatives and the save slots once, and writes each of its results once.
@@ -32,6 +34,8 @@ struct IntArgs {
     float* a_act_dot;
     const float* a_excitations;
     float* qfrc_muscle;
+    vec3* stl_contact_state;
+    const vec3* stl_contact_state_dot;
     // Data: integrator
     const float* next_time;
     float* step_size;
@@ -46,6 +50,7 @@ struct IntArgs {
     const ActuatorMetadata* actuator_metadata;
     const float* qvel_weights;
     const float* z_weights;
+    const StatefulContact* stl_contact;
 };
 
 // m.opt's step size controller and error norm
@@ -55,7 +60,8 @@ struct IntOptions {
     int pi_controller, use_inf_norm;
 };
 
-constexpr int NM = mmodel::NM, NA = fmodel::NACT, NQ = model::NQ, NV = model::NV, NZ = 2 * NM + NA;
+constexpr int NM = mmodel::NM, NA = fmodel::NACT, NS = fmodel::NSTL, NQ = model::NQ, NV = model::NV,
+              NZ = 2 * NM + NA;
 
 // A world's integrated state (a save slot)
 struct State {
@@ -65,6 +71,7 @@ struct State {
     float m_state[NM];
     float m_act[NM];
     float a_act[NA > 0 ? NA : 1];
+    vec3 stl_contact_state[NS > 0 ? NS : 1];
 };
 
 // What an attempt keeps between its kernels, per world (global memory). finished: post accepted the step that reaches
@@ -87,6 +94,7 @@ struct LaneModel {
     float m_act_lo[slots(NM)], m_act_hi[slots(NM)], fiber_lo[slots(NM)], fiber_hi[slots(NM)];
     bool rigid_tendon[slots(NM)];
     float a_act_lo[slots(NA)], a_act_hi[slots(NA)], tau[slots(NA)];
+    float settle_velocity[slots(NS)];
 };
 
 __device__ inline LaneModel load_model(const IntArgs& a, int lane) {
@@ -114,6 +122,9 @@ __device__ inline LaneModel load_model(const IntArgs& a, int lane) {
         lm.a_act_hi[k] = am.max_activation;
         lm.tau[k] = am.activation_time_constant;
     }
+#pragma unroll
+    for (int k = 0; k < slots(NS); ++k)
+        lm.settle_velocity[k] = lane + 32 * k < NS ? a.stl_contact[lane + 32 * k].settle_velocity : 1.0f;
     return lm;
 }
 
@@ -122,34 +133,40 @@ __device__ inline LaneModel load_model(const IntArgs& a, int lane) {
 struct LaneState {
     float time;
     float qvel[slots(NV)], m_state[slots(NM)], m_act[slots(NM)], a_act[slots(NA)];
+    vec3 stl[slots(NS)];  // the stateful contacts' (K, p0)
     float q[7], u[6];
 };
 
 // The derivatives matching a LaneState (udot: the mobilizer's dofs' accelerations)
 struct LaneDeriv {
     float qacc[slots(NV)], m_state_dot[slots(NM)], m_act_dot[slots(NM)], a_act_dot[slots(NA)];
+    vec3 stl_dot[slots(NS)];  // the stateful contacts' (|p0 - p0_last|, p0)
     float udot[6];
 };
 
 // Where a world's state lives: the Data's arrays at world w, or a save slot
 struct StateRef {
     float *time, *qpos, *qvel, *m_state, *m_act, *a_act;
+    vec3* stl;
 };
 
 __device__ inline StateRef data_state(const IntArgs& a, int w) {
-    return {a.time + w, a.qpos + w * NQ, a.qvel + w * NV, a.m_state + w * NM, a.m_act + w * NM, a.a_act + w * NA};
+    return {a.time + w,       a.qpos + w * NQ,  a.qvel + w * NV, a.m_state + w * NM,
+            a.m_act + w * NM, a.a_act + w * NA, a.stl_contact_state + w * NS};
 }
 
-__device__ inline StateRef slot_state(State& s) { return {&s.time, s.qpos, s.qvel, s.m_state, s.m_act, s.a_act}; }
+__device__ inline StateRef slot_state(State& s) {
+    return {&s.time, s.qpos, s.qvel, s.m_state, s.m_act, s.a_act, s.stl_contact_state};
+}
 
-template <int N>
-__device__ inline void load_slots(float (&x)[slots(N)], const float* p, int lane) {
+template <int N, typename T>
+__device__ inline void load_slots(T (&x)[slots(N)], const T* p, int lane) {
 #pragma unroll
-    for (int k = 0; k < slots(N); ++k) x[k] = lane + 32 * k < N ? p[lane + 32 * k] : 0.0f;
+    for (int k = 0; k < slots(N); ++k) x[k] = lane + 32 * k < N ? p[lane + 32 * k] : T();
 }
 
-template <int N>
-__device__ inline void store_slots(float* p, const float (&x)[slots(N)], int lane) {
+template <int N, typename T>
+__device__ inline void store_slots(T* p, const T (&x)[slots(N)], int lane) {
 #pragma unroll
     for (int k = 0; k < slots(N); ++k)
         if (lane + 32 * k < N) p[lane + 32 * k] = x[k];
@@ -162,6 +179,7 @@ __device__ inline LaneState load(const StateRef& r, int lane, const LaneModel& l
     load_slots<NM>(x.m_state, r.m_state, lane);
     load_slots<NM>(x.m_act, r.m_act, lane);
     load_slots<NA>(x.a_act, r.a_act, lane);
+    load_slots<NS>(x.stl, r.stl, lane);
 #pragma unroll
     for (int i = 0; i < 7; ++i) x.q[i] = i < lm.nq ? r.qpos[lm.qadr + i] : 0.0f;
 #pragma unroll
@@ -175,6 +193,7 @@ __device__ inline void store(const StateRef& r, int lane, const LaneModel& lm, c
     store_slots<NM>(r.m_state, x.m_state, lane);
     store_slots<NM>(r.m_act, x.m_act, lane);
     store_slots<NA>(r.a_act, x.a_act, lane);
+    store_slots<NS>(r.stl, x.stl, lane);
 #pragma unroll
     for (int i = 0; i < 7; ++i)
         if (i < lm.nq) r.qpos[lm.qadr + i] = x.q[i];
@@ -186,6 +205,7 @@ __device__ inline LaneDeriv load_deriv(const IntArgs& a, int w, int lane, const 
     load_slots<NM>(dx.m_state_dot, a.m_state_dot + w * NM, lane);
     load_slots<NM>(dx.m_act_dot, a.m_act_dot + w * NM, lane);
     load_slots<NA>(dx.a_act_dot, a.a_act_dot + w * NA, lane);
+    load_slots<NS>(dx.stl_dot, a.stl_contact_state_dot + w * NS, lane);
 #pragma unroll
     for (int i = 0; i < 6; ++i) dx.udot[i] = i < lm.nu ? a.qacc[w * NV + lm.dadr + i] : 0.0f;
     return dx;
@@ -212,8 +232,11 @@ __device__ inline float warp_reduce(float v, bool use_max) {
     return v;
 }
 
-// common.advance, symplectic: x + h dx for the activations, fiber states and velocities, then the positions from the
-// new velocities (mobilizers.integrate), then the time
+// math.step_up: 0 to 1 as x goes from 0 to 1, with zero first and second derivatives at both ends
+__device__ inline float step_up(float x) { return x * x * x * (10.0f + x * (6.0f * x - 15.0f)); }
+
+// common.advance, symplectic: x + h dx for the activations, fiber states and velocities, the stateful contacts' new
+// states, then the positions from the new velocities (mobilizers.integrate), then the time
 __device__ inline LaneState advanced(const LaneModel& lm, const LaneState& x, const LaneDeriv& dx, float h) {
     LaneState y = x;
 #pragma unroll
@@ -226,6 +249,16 @@ __device__ inline LaneState advanced(const LaneModel& lm, const LaneState& x, co
 #pragma unroll
     for (int k = 0; k < slots(NA); ++k)
         y.a_act[k] = wp::clamp(x.a_act[k] + dx.a_act_dot[k] * h, lm.a_act_lo[k], lm.a_act_hi[k]);
+    if constexpr (NS > 0) {  // common._next_stl_contact_state: the new anchor p0, the sliding state K from its speed
+#pragma unroll
+        for (int k = 0; k < slots(NS); ++k) {
+            const vec3& dot = dx.stl_dot[k];
+            // An anchor that didn't move is sticking (K = 0). With no time passed, the previous sliding state stays
+            const float K = h > BOLT_SIG_REAL ? step_up(wp::clamp(dot[0] / h / lm.settle_velocity[k], 0.0f, 1.0f))
+                                              : x.stl[k][0];
+            y.stl[k] = vec3(K, dot[1], dot[2]);
+        }
+    }
 #pragma unroll
     for (int k = 0; k < slots(NV); ++k) y.qvel[k] = x.qvel[k] + dx.qacc[k] * h;
 #pragma unroll
@@ -380,37 +413,47 @@ __device__ inline void finish(const IntArgs& a, int w, AttemptScratch& s) {
 
 // The attempt kernels read everything first, before their branches and __syncwarp: one round trip to memory
 
-__device__ inline void attempt_pre(const IntArgs& a, int w, int lane, AttemptScratch& s) {
+// attempt_pre's parts: the target time and saving y0, the full step to y1, the first half step. Without implicit
+// damping, one kernel does them all (PRE_ALL); with it, the accelerations depend on the step, so each step's dynamics
+// run between the parts (euler_adaptive.attempt_adaptive_step's implicit_accelerations)
+constexpr int PRE_TARGET = 1, PRE_FULL = 2, PRE_HALF = 4, PRE_ALL = PRE_TARGET | PRE_FULL | PRE_HALF;
+
+template <int PARTS> __device__ inline void attempt_pre(const IntArgs& a, int w, int lane, AttemptScratch& s) {
+    constexpr bool target = PARTS & PRE_TARGET, full = PARTS & PRE_FULL, half = PARTS & PRE_HALF;
     const bool done = a.integration_done[w], finished = s.finished;
     const LaneModel lm = load_model(a, lane);
     const LaneState y0 = load(data_state(a, w), lane, lm);
-    const LaneDeriv dy0 = load_deriv(a, w, lane, lm);
+    LaneDeriv dy0;
+    if (full || half) dy0 = load_deriv(a, w, lane, lm);
     float excitation[slots(NA)];
-    load_slots<NA>(excitation, a.a_excitations + w * NA, lane);
-    const float t0 = y0.time, t_max = a.next_time[w], hs = a.step_size[w];
+    if (half) load_slots<NA>(excitation, a.a_excitations + w * NA, lane);
+    const float t0 = y0.time, t_max = target ? a.next_time[w] : 0.0f, hs = target ? a.step_size[w] : 0.0f;
+    float h = target ? 0.0f : s.h;
     __syncwarp();  // every lane has read the state (the mobilizer lanes, other lanes' velocities) before it changes
-    if (done || finished) {
-        if (lane == 0) {
+    if (done || finished) {  // (after the target part, a finished world is done)
+        if (target && lane == 0) {
             if (finished) finish(a, w, s);
             a.actual_step_size[w] = 0.0f;
         }
         return;
     }
     int limited = 0;
-    float t1;
-    if (t_max < t0 + 0.95f * hs) {
-        limited = 1;
-        t1 = t_max;
-    } else if (t_max > t0 + 1.001f * hs) {
-        t1 = t0 + hs;
-    } else {
-        t1 = t_max;
+    float t1 = 0.0f;
+    if (target) {
+        if (t_max < t0 + 0.95f * hs) {
+            limited = 1;
+            t1 = t_max;
+        } else if (t_max > t0 + 1.001f * hs) {
+            t1 = t0 + hs;
+        } else {
+            t1 = t_max;
+        }
+        h = t1 - t0;
+        store(slot_state(s.y0), lane, lm, y0);
     }
-    const float h = t1 - t0;
-    store(slot_state(s.y0), lane, lm, y0);
-    store(slot_state(s.y1), lane, lm, advanced(lm, y0, dy0, h));
-    store_with_activation_dot(a, w, lane, lm, advanced(lm, y0, dy0, 0.5f * h), excitation);
-    if (lane == 0) {
+    if (full) store(slot_state(s.y1), lane, lm, advanced(lm, y0, dy0, h));
+    if (half) store_with_activation_dot(a, w, lane, lm, advanced(lm, y0, dy0, 0.5f * h), excitation);
+    if (target && lane == 0) {
         a.actual_step_size[w] = h;
         a.steps_attempted[w] += 1;
         s.t1 = t1;

@@ -169,11 +169,31 @@ __device__ inline vec3 station_velocity(const transform& X_GB, const spatial_vec
     return wp::add(wp::spatial_bottom(V_GB), wp::cross(wp::spatial_top(V_GB), r));
 }
 
-// hunt_crossley._process_contacts_hc's force on body2 (body1 gets its opposite), or false when it doesn't push
+// hunt_crossley._process_contacts_hc's implicit friction damping of a ground contact: the damping matrix C of the
+// friction force f_friction(v_t) at the contact point (its slope in the slip velocity), from the normal force f
+__device__ inline mat33 friction_damping(float f, float f_friction, const vec3& normal, const vec3& v_t, float v_slip,
+                                         float us, float ud, float uv, float transition_velocity) {
+    const mat33 T = wp::sub(wp::identity<3, float>(), wp::outer(normal, normal));
+    if (!(v_slip > BOLT_MINVAL))  // the slope at zero slip, in all directions
+        return wp::mul(f * ((ud + 2.0f * (us - ud)) / transition_velocity + uv), T);
+    const float vr = v_slip / transition_velocity;
+    const float q = 1.0f / (1.0f + vr * vr);
+    float slope = f * uv;
+    if (vr < 1.0f)
+        slope += f / transition_velocity * (ud + 2.0f * (us - ud) * q * (1.0f - 2.0f * vr * vr * q));
+    else
+        slope -= f / transition_velocity * 4.0f * (us - ud) * vr * q * q;
+    const vec3 t_hat = wp::div(v_t, v_slip);
+    const mat33 along = wp::outer(t_hat, t_hat);
+    return wp::add(wp::mul(fmaxf(slope, 0.0f), along), wp::mul(f_friction / v_slip, wp::sub(T, along)));
+}
+
+// hunt_crossley._process_contacts_hc's force on body2 (body1 gets its opposite), or false when it doesn't push.
+// damping (a ground contact's, with implicit friction damping; else null): out, its friction_damping
 __device__ inline bool hunt_crossley(const Contact& c, float curvature, const wp::vec_t<5, float>& friction,
                                      float stiffness, float dissipation, float transition_velocity,
                                      const transform& X1, const spatial_vector& V1, const transform& X2,
-                                     const spatial_vector& V2, vec3& force) {
+                                     const spatial_vector& V2, vec3& force, mat33* damping = nullptr) {
     float depth = -c.dist;
     if (depth < 0.0f) return false;
     const vec3 normal = c.normal;
@@ -192,11 +212,13 @@ __device__ inline bool hunt_crossley(const Contact& c, float curvature, const wp
     if (f <= 0.0f) return false;
     force = wp::mul(f, normal);
     float v_slip = wp::length(v_t);
+    float f_friction = 0.0f;
     if (v_slip > BOLT_MINVAL) {
         float v_rel = v_slip / transition_velocity;
-        float f_friction = f * (fminf(v_rel, 1.0f) * (ud + 2.0f * (us - ud) / (1.0f + v_rel * v_rel)) + uv * v_slip);
+        f_friction = f * (fminf(v_rel, 1.0f) * (ud + 2.0f * (us - ud) / (1.0f + v_rel * v_rel)) + uv * v_slip);
         force = wp::add(force, wp::div(wp::mul(f_friction, v_t), v_slip));
     }
+    if (damping) *damping = friction_damping(f, f_friction, normal, v_t, v_slip, us, ud, uv, transition_velocity);
     return true;
 }
 
@@ -205,6 +227,105 @@ __device__ inline spatial_vector force_at_location(const transform& X_GB, const 
     vec3 station = wp::transform_point(wp::transform_inverse(X_GB), location);
     vec3 trq = wp::cross(wp::quat_rotate(wp::transform_get_rotation(X_GB), station), force);
     return spatial_vector(trq, force);
+}
+
+// --- stateful contacts (stateful_contacts.py): a station of a body against a contact plane, with a friction state ---
+
+// bolt.types.StatefulContact (96 bytes)
+struct StatefulContact {
+    transform contact_plane_transform;
+    vec3 shape_parameters;
+    float normal_viscosity;
+    float max_normal_force;
+    float friction_elasticity;
+    float friction_viscosity;
+    float settle_velocity;
+    float initial_mu_static;
+    float initial_mu_kinetic;
+    float margin;
+    bool use_exp_force;
+    int siteid;
+    int bodyid;
+    vec3 station_B;
+};
+static_assert(sizeof(StatefulContact) == 96, "StatefulContact layout");
+
+// stateful_contacts.compute_normal_force
+__device__ inline float stl_normal_force(float pz, float vz, const vec3& shape_params, float kv_norm,
+                                         float max_normal_force, bool use_exp_force) {
+    if (use_exp_force) {
+        const float d0 = shape_params[0], d1 = shape_params[1], d2 = shape_params[2];
+        float fz_elas = d1 * wp::exp(-d2 * (pz - d0));
+        float fz_damp = -kv_norm * vz * fz_elas;
+        return wp::clamp(fz_elas + fz_damp, 0.0f, max_normal_force);
+    }
+    const float k = 0.5f * wp::pow(max_normal_force, 2.0f / 3.0f), c = kv_norm;
+    const float radius = shape_params[0];
+    const float cf = 1e-5f, bd = 300.0f, bv = 50.0f;  // the smoothing constants
+    const float indentation = -pz, v_n = -vz;
+    float fh_pos = (4.0f / 3.0f) * k * wp::sqrt(radius * k) *
+                   wp::pow(wp::sqrt(indentation * indentation + cf), 3.0f / 2.0f);
+    float fh_smooth = fh_pos * (1.0f / 2.0f + (1.0f / 2.0f) * wp::tanh(bd * indentation));
+    float fhc_pos = fh_smooth * (1.0f + (3.0f / 2.0f) * c * v_n);
+    return fhc_pos * (1.0f / 2.0f + (1.0f / 2.0f) * wp::tanh(bv * (v_n + (2.0f / (3.0f * c)))));
+}
+
+// stateful_contacts.compute_friction: the friction force, and the new anchor point p0
+__device__ inline wp::vec2 stl_friction(wp::vec2& p0, const wp::vec2& pxy, const wp::vec2& vxy, float fxy_limit,
+                                        float K, float kp_fric, float kv_fric) {
+    // Model 1: pure damping (when sliding, K = 1)
+    const float fxy_limit_sqr = fxy_limit * fxy_limit;
+    wp::vec2 fric_damp_mod1_P = wp::mul(-kv_fric, vxy), fric_damp_mod2_P = wp::mul(-kv_fric, vxy);
+    if (wp::length_sq(fric_damp_mod1_P) > fxy_limit_sqr)
+        fric_damp_mod1_P = wp::mul(fxy_limit, wp::normalize(fric_damp_mod1_P));
+    // Model 2: damped linear spring
+    wp::vec2 fric_elas_mod2_P = wp::mul(-kp_fric, wp::sub(pxy, p0));
+    wp::vec2 fric_mod2_P = wp::add(fric_elas_mod2_P, fric_damp_mod2_P);
+    float fxy_mod2_sqr = wp::length_sq(fric_mod2_P);
+    if (fxy_mod2_sqr > fxy_limit_sqr) {
+        float scale = fxy_limit / wp::sqrt(fxy_mod2_sqr);
+        fric_elas_mod2_P = wp::mul(fric_elas_mod2_P, scale);
+        fric_damp_mod2_P = wp::mul(fric_damp_mod2_P, scale);
+    }
+    // Blend models 1 and 2 by K
+    wp::vec2 fric_elas_P = wp::mul(fric_elas_mod2_P, 1.0f - K);
+    wp::vec2 fric_damp_P = wp::add(fric_damp_mod2_P, wp::mul(wp::sub(fric_damp_mod1_P, fric_damp_mod2_P), K));
+    // p0 consistent with the elastic component
+    p0 = wp::add(pxy, wp::div(fric_elas_P, kp_fric));
+    return wp::add(fric_elas_P, fric_damp_P);
+}
+
+// stateful_contacts._process_contacts of the contact c at station_B of its body (the site's offset), with the state
+// (K, p0): its force on the body in ground, and the state derivative it writes (|p0 - p0_last|, p0)
+__device__ inline vec3 stateful_contact(const StatefulContact& c, const vec3& station_B, const transform& X_GB,
+                                        const spatial_vector& V_GB, const vec3& state, vec3& state_dot) {
+    const transform& X_GP = c.contact_plane_transform;
+    const quat R_GP = wp::transform_get_rotation(X_GP);
+    // The site's position and velocity (position._site_local_to_global, velocity._site_global_velocity) in the plane
+    const vec3 p_G = wp::add(wp::transform_get_translation(X_GB),
+                             wp::quat_rotate(wp::transform_get_rotation(X_GB), station_B));
+    const vec3 p_P = wp::transform_point(wp::transform_inverse(X_GP), p_G);
+    const float pz = p_P[2] - c.margin;
+    const wp::vec2 pxy(p_P[0], p_P[1]);
+    const vec3 v_P = wp::quat_rotate(wp::quat_inverse(R_GP), station_velocity(X_GB, V_GB, station_B));
+    const float vz = v_P[2];
+    const wp::vec2 vxy(v_P[0], v_P[1]);
+
+    const float fz = stl_normal_force(pz, vz, c.shape_parameters, c.normal_viscosity, c.max_normal_force,
+                                      c.use_exp_force);
+    const float K = state[0];
+    const wp::vec2 p0_last(state[1], state[2]);
+    wp::vec2 p0 = p0_last, fric_P;
+    const float mu = c.initial_mu_static - K * (c.initial_mu_static - c.initial_mu_kinetic);
+    const float fxy_limit = mu * fz;
+    if (fxy_limit < BOLT_SIG_REAL) {
+        fric_P = wp::vec2(0.0f);
+        p0 = pxy;
+    } else {
+        fric_P = stl_friction(p0, pxy, vxy, fxy_limit, K, c.friction_elasticity, c.friction_viscosity);
+    }
+    state_dot = vec3(wp::length(wp::sub(p0, p0_last)), p0[0], p0[1]);
+    return wp::quat_rotate(R_GP, vec3(fric_P[0], fric_P[1], fz));
 }
 
 }  // namespace bolt

@@ -10,6 +10,7 @@ from bolt.types import IntegratorType
 
 from ..contact import collision_driver
 from ..contact import hunt_crossley
+from ..contact import stateful_contacts
 from ..dynamics import acceleration
 from ..dynamics import actuators
 from ..kinematics import position
@@ -37,8 +38,12 @@ _ENTRY_POINTS = """
 #define BOLT_STAGE(ns) extern "C" __global__ void __launch_bounds__(32 * ns::WPB)
 BOLT_STAGE(model) bolt_kin(const __grid_constant__ bolt::KinArgs a, int n) { bolt::kin_kernel<true>(a, n); }
 BOLT_STAGE(model) bolt_kin_dyn(const __grid_constant__ bolt::KinArgs a, int n) { bolt::kin_kernel<false>(a, n); }
-BOLT_STAGE(model) bolt_dyn(const __grid_constant__ bolt::DynArgs a, int n) { bolt::dyn_kernel<false>(a, n); }
-BOLT_STAGE(model) bolt_dyn_obs(const __grid_constant__ bolt::DynArgs a, int n) { bolt::dyn_kernel<true>(a, n); }
+BOLT_STAGE(model) bolt_dyn(const __grid_constant__ bolt::DynArgs a, int n, float implicit_step_scale) {
+    bolt::dyn_kernel<false>(a, n, implicit_step_scale);
+}
+BOLT_STAGE(model) bolt_dyn_obs(const __grid_constant__ bolt::DynArgs a, int n, float implicit_step_scale) {
+    bolt::dyn_kernel<true>(a, n, implicit_step_scale);
+}
 BOLT_STAGE(mmodel) bolt_muscles(const __grid_constant__ bolt::MusArgs a, int n) {
     bolt::muscles_kernel<true, true>(a, n);
 }
@@ -52,11 +57,16 @@ BOLT_STAGE(fmodel) bolt_forces(const __grid_constant__ bolt::FrcArgs a, int n, f
                                int flags) {
     bolt::forces_kernel(a, n, wp::vec3(gx, gy, gz), flags);
 }
-extern "C" __global__ void __launch_bounds__(128) bolt_attempt_pre(const __grid_constant__ bolt::IntArgs a,
-                                                                   bolt::AttemptScratch* s, int n) {
-    const int w = blockIdx.x * 4 + threadIdx.x / 32;
-    if (w < n) bolt::attempt_pre(a, w, threadIdx.x % 32, s[w]);
-}
+#define BOLT_ATTEMPT_PRE(name, parts)                                                                              \\
+    extern "C" __global__ void __launch_bounds__(128) name(const __grid_constant__ bolt::IntArgs a,                \\
+                                                           bolt::AttemptScratch* s, int n) {                       \\
+        const int w = blockIdx.x * 4 + threadIdx.x / 32;                                                           \\
+        if (w < n) bolt::attempt_pre<parts>(a, w, threadIdx.x % 32, s[w]);                                         \\
+    }
+BOLT_ATTEMPT_PRE(bolt_attempt_pre, bolt::PRE_ALL)
+BOLT_ATTEMPT_PRE(bolt_attempt_target, bolt::PRE_TARGET)
+BOLT_ATTEMPT_PRE(bolt_attempt_full, bolt::PRE_FULL)
+BOLT_ATTEMPT_PRE(bolt_attempt_half, bolt::PRE_HALF)
 extern "C" __global__ void __launch_bounds__(128) bolt_attempt_post(const __grid_constant__ bolt::IntArgs a,
                                                                     const __grid_constant__ bolt::IntOptions o,
                                                                     bolt::AttemptScratch* s, int* nintegrating,
@@ -85,8 +95,6 @@ def check_supported(m, d) -> list[str]:
         out.append(f"integrator {IntegratorType(m.opt.integrator).name} (only EULER_ADAPTIVE)")
     if m.ncoupler:
         out.append("coordinate couplers")
-    if m.opt.implicit_damping or m.opt.implicit_friction_damping:
-        out.append("implicit damping")
     return sorted(set(out))
 
 
@@ -107,12 +115,18 @@ class FusedPipeline:
         module = driver.Module(build.compile_cubin(source, self.device, f"pipeline_{key}"), self.device)
         stage = (ARG_STRUCT, ARG_INT)
         self._kin = {True: module.kernel("bolt_kin", stage), False: module.kernel("bolt_kin_dyn", stage)}
-        self._dyn = {False: module.kernel("bolt_dyn", stage), True: module.kernel("bolt_dyn_obs", stage)}
+        dyn = stage + (ARG_FLOAT,)
+        self._dyn = {False: module.kernel("bolt_dyn", dyn), True: module.kernel("bolt_dyn_obs", dyn)}
         self._muscles = {(True, True): module.kernel("bolt_muscles", stage),
                          (True, False): module.kernel("bolt_muscles_dyn", stage),
                          (False, True): module.kernel("bolt_muscles_obs", stage)}
         self._forces = module.kernel("bolt_forces", (ARG_STRUCT, ARG_INT) + (ARG_FLOAT,) * 3 + (ARG_INT,))
-        self._pre = module.kernel("bolt_attempt_pre", (ARG_STRUCT, ARG_PTR, ARG_INT))
+        # The accelerations depend on the step with implicit damping (baked into the dynamics): attempt_pre is split
+        # around the dynamics of the full step and of the first half step
+        self.implicit = self.skeleton.implicit_damping or self.skeleton.implicit_friction_damping
+        pre = (ARG_STRUCT, ARG_PTR, ARG_INT)
+        self._pre = module.kernel("bolt_attempt_pre", pre)
+        self._pre_parts = [module.kernel(f"bolt_attempt_{p}", pre) for p in ("target", "full", "half")]
         self._post = module.kernel("bolt_attempt_post", (ARG_STRUCT, ARG_STRUCT, ARG_PTR, ARG_PTR, ARG_INT))
         self._step_done = module.kernel("bolt_step_done", (ARG_STRUCT, ARG_PTR, ARG_INT))
         self.module = module
@@ -120,8 +134,10 @@ class FusedPipeline:
         size = wp.zeros(1, dtype=wp.int32, device=self.device)
         module.kernel("bolt_attempt_scratch_size", (ARG_PTR,)).launch(1, 1, [size])
         self._attempt_scratch = wp.zeros(d.nworld * int(size.numpy()[0]), dtype=wp.uint8, device=self.device)
-        # observe()'s Warp contact kernel adds its body forces here: the force kernel's are the ones the dynamics used
+        # observe()'s Warp contact kernels write their body forces and state derivatives here: the force kernel's are
+        # the ones the dynamics and the integrator used
         self._contact_scratch = wp.zeros_like(d.body_F_contact)
+        self._stl_contact_state_dot_scratch = wp.zeros_like(d.stl_contact_state_dot)
 
     # --- stages ---
 
@@ -152,38 +168,47 @@ class FusedPipeline:
         self._launch(self._forces, self.force.worlds_per_block, d, args.pack(args.FRC, m, d), d.nworld,
                      float(g[0]), float(g[1]), float(g[2]), flags)
 
-    def dynamics(self, m, d, observe: bool = True):
+    def dynamics(self, m, d, observe: bool = True, implicit_step_scale: float = 1.0):
         """
-        realize_articulated_body_inertia then compute_accelerations (calc_udot). observe=False: qacc only, not the
-        intermediates the integrator doesn't read (mob_G, mob_DI, body_articulated_centrifugal_force, body_A_GB)
+        realize_articulated_body_inertia then compute_accelerations (calc_udot), with implicit damping for a step of
+        implicit_step_scale * d.actual_step_size. observe=False: qacc only, not the intermediates the integrator doesn't
+        read (mob_G, mob_DI, body_articulated_centrifugal_force, body_A_GB)
         """
         acceleration.world_acceleration(m, d)
-        self._launch(self._dyn[observe], self.skeleton.worlds_per_block, d, args.pack(args.DYN, m, d), d.nworld)
+        self._accelerations(m, d, observe, implicit_step_scale)
+
+    def _accelerations(self, m, d, observe: bool, implicit_step_scale: float):
+        """ dynamics() without the ground's acceleration (set by an earlier dynamics()) """
+        self._launch(self._dyn[observe], self.skeleton.worlds_per_block, d, args.pack(args.DYN, m, d), d.nworld,
+                     float(implicit_step_scale))
 
     # --- the pipeline ---
 
-    def fwd(self, m, d, observe: bool = True):
+    def fwd(self, m, d, observe: bool = True, implicit_step_scale: float = 1.0):
         """ forward.fwd. observe=False (the substeps): only what the dynamics read; see observe() """
         actuators.activation_dynamics(m, d)
-        self._fwd_stages(m, d, observe)
+        self._fwd_stages(m, d, observe, implicit_step_scale)
         if observe:
             self._observe_world(m, d)
 
-    def _fwd_stages(self, m, d, observe: bool = False):
+    def _fwd_stages(self, m, d, observe: bool = False, implicit_step_scale: float = 1.0,
+                    observe_dynamics: bool | None = None):
         """
         fwd's stage kernels, without the actuators' activation dynamics (the attempt kernels do them). observe=False
-        (the substeps): each stage writes only what the later stages and the integrator read
+        (the substeps): each stage writes only what the later stages and the integrator read. observe_dynamics: the
+        dynamics' observations (default: observe)
         """
         self.kinematics(m, d, observations=observe)
         self.muscles(m, d, dynamics=True, observations=observe)
         self.forces(m, d)
-        self.dynamics(m, d, observe)
+        self.dynamics(m, d, observe if observe_dynamics is None else observe_dynamics, implicit_step_scale)
 
     def observe(self, m, d):
         """ Writes what fwd(observe=False) skipped, for the current (realized) state """
         self.kinematics(m, d)
         self.muscles(m, d, dynamics=False, observations=True)
-        self.dynamics(m, d)
+        if not self.implicit:  # (with implicit damping, the attempts' last dynamics wrote them: see _attempt)
+            self.dynamics(m, d)
         self._observe_world(m, d)
 
     def _observe_world(self, m, d):
@@ -195,7 +220,9 @@ class FusedPipeline:
         d.geom_cforce.zero_()
         d.geom_self_cforce.zero_()
         d.body_self_cforce.zero_()
-        hunt_crossley.contact_forces_hc(m, d, body_F_contact_out=self._contact_scratch)
+        hunt_crossley.contact_forces_hc(m, d, body_F_contact_out=self._contact_scratch, damping_matrices=False)
+        stateful_contacts.contact_forces(m, d, body_F_contact_out=self._contact_scratch,
+                                         stl_contact_state_dot_out=self._stl_contact_state_dot_scratch)
 
     def step(self, m, d):
         """ step.step: adaptive Euler from d.time to d.next_time, then the observations of the final state """
@@ -213,16 +240,30 @@ class FusedPipeline:
         """ euler_adaptive.attempt_adaptive_step: one attempt of every world still integrating """
         int_args, n = args.pack(args.INT, m, d), d.nworld
         int_grid = (n + _INT_BLOCK // 32 - 1) // (_INT_BLOCK // 32)
-        self._pre.launch(int_grid, _INT_BLOCK, [int_args, self._attempt_scratch, n])
-        self._fwd_stages(m, d)  # the mid-point
+        def pre(kernel):
+            kernel.launch(int_grid, _INT_BLOCK, [int_args, self._attempt_scratch, n])
+
+        if self.implicit:  # the accelerations of the full step, then of the half step (implicit_accelerations)
+            target, full, half = self._pre_parts
+            pre(target)
+            self._accelerations(m, d, False, 1.0)
+            pre(full)
+            self._accelerations(m, d, False, 0.5)
+            pre(half)
+        else:
+            pre(self._pre)
+        self._fwd_stages(m, d, implicit_step_scale=0.5)  # the mid-point
         self._post.launch(int_grid, _INT_BLOCK,
                           [int_args, args.IntOptions.from_model(m), self._attempt_scratch, d.nintegrating, n])
-        self._fwd_stages(m, d)  # the derivatives for the next attempt (or step)
+        # The derivatives for the next attempt (or step). With implicit damping, also the dynamics' observations, which
+        # depend on the world's last step: observe() can't recompute them (the worlds done early have no step size)
+        self._fwd_stages(m, d, observe_dynamics=self.implicit)
 
 
 def build_stages(m, d) -> FusedPipeline:
     """ The fused kernels of (m, d), built on first use, for any model stage_problems accepts (tests, profiling) """
-    return cached(m, d, "pipeline", (), lambda: FusedPipeline(m, d))
+    o = m.opt  # (the options the kernels bake in)
+    return cached(m, d, "pipeline", (o.implicit_damping, o.implicit_friction_damping), lambda: FusedPipeline(m, d))
 
 
 def rebuild(m, d) -> FusedPipeline:

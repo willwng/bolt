@@ -14,10 +14,11 @@ import pytest
 import warp as wp
 
 import bolt
+from bolt._src.contact import stateful_contacts
 from bolt._src.cuda import pipeline
 from bolt._src.pipeline import forward
 from bolt._src.pipeline import step as step_mod
-from models import FN_PATH_FILE, FN_PATH_MODEL, STANDING_PELVIS_HEIGHT, model_path
+from models import FN_PATH_FILE, FN_PATH_MODEL, STANDING_PELVIS_HEIGHT, model_path, stateful_contact_model
 
 N_WORLDS = 16
 # Relative to each field's largest magnitude. The fused kernels sum in other orders than the reference's atomics, and
@@ -49,6 +50,10 @@ DYNAMICS = ["mob_G", "mob_DI", "body_articulated_centrifugal_force", "qacc", "bo
 # What observe() writes besides the muscle observations
 WORLD_OBSERVATIONS = ["site_pos_G", "site_vel_G", "geom_X", "grf", "geom_cforce", "geom_self_cforce",
                       "body_self_cforce"]
+# The force stage's outputs on a model with stateful contacts
+STATEFUL_FORCES = FORCES + ["stl_contact_state_dot"]
+# The implicit damping options (m.opt), each tested on its own
+IMPLICIT = ["implicit_damping", "implicit_friction_damping"]
 
 pytestmark = pytest.mark.skipif(not wp.is_cuda_available(), reason="the fused pipeline is CUDA only")
 
@@ -105,14 +110,40 @@ def _set_state(lr, seed: int):
     d.m_act.assign(rng.uniform(0.05, 1.0, size=(N_WORLDS, m.nmuscle)).astype(np.float32))
     if m.nactuator:
         d.a_act.assign(rng.uniform(0.0, 1.0, size=(N_WORLDS, m.nactuator)).astype(np.float32))
+    if m.nstlcontact:  # sliding states across [0, 1], anchors a few mm from the stations: sticking and sliding
+        state = d.stl_contact_state.numpy()
+        state[..., 0] = rng.uniform(0.0, 1.0, size=state.shape[:2])
+        state[..., 1:] += 0.002 * rng.standard_normal(state[..., 1:].shape)
+        d.stl_contact_state.assign(state)
+    d.actual_step_size.assign(rng.uniform(2e-3, 1e-2, size=N_WORLDS).astype(np.float32))  # (implicit damping's)
 
 
-def _load(n_worlds: int = N_WORLDS, explicit_gravity: bool = True):
-    lr = bolt.load_model(model_path=model_path(FN_PATH_MODEL), n_worlds=n_worlds,
+def _load(n_worlds: int = N_WORLDS, explicit_gravity: bool = True, path: str | None = None,
+          implicit: str | None = None):
+    """ FN_PATH_MODEL, or the copy of it at path (stateful_contact_model); implicit: an m.opt option to turn on """
+    lr = bolt.load_model(model_path=path or model_path(FN_PATH_MODEL), n_worlds=n_worlds,
                          integrator=bolt.IntegratorType.EULER_ADAPTIVE, requires_visuals=False,
                          muscle_fn_path=FN_PATH_FILE, fused=True)
     lr.model.opt.explicit_gravity = explicit_gravity
+    if implicit:
+        setattr(lr.model.opt, implicit, True)
     return lr
+
+
+@pytest.fixture(scope="module")
+def stateful_contacts_path(tmp_path_factory) -> str:
+    """ FN_PATH_MODEL with stateful contacts on the feet, next to its Hunt-Crossley ones """
+    return stateful_contact_model(str(tmp_path_factory.mktemp("stateful_contacts")))
+
+
+def _check_stateful_contacts_push(m, d):
+    """ The test needs the stateful contacts engaged: their (Warp) forces on the bodies, alone, are not all zero """
+    F = wp.zeros_like(d.body_F_contact)
+    grf = wp.clone(d.grf)
+    stateful_contacts.contact_forces(m, d, body_F_contact_out=F,
+                                     stl_contact_state_dot_out=wp.zeros_like(d.stl_contact_state_dot))
+    d.grf.assign(grf)
+    assert np.abs(_flat(F)).max() > 1.0, "the test needs the stateful contacts to push"
 
 
 def _restore(d, snapshot: dict):
@@ -120,20 +151,23 @@ def _restore(d, snapshot: dict):
         getattr(d, k).assign(v)
 
 
-def _realized(lr, outputs: list[str]):
+def _realized(lr, outputs: list[str], implicit_step_scale: float = 1.0):
     """
     Realizes state 1 by the Warp fwd, then sets outputs to state 2's values. Returns the reference: state 1's Data
-    outputs and contact count (flattened, _flat), and its fiber velocity solve's residual
+    outputs and contact count (flattened, _flat), and its fiber velocity solve's residual. Checks that state 1 engages
+    the stateful contacts, if any
     """
     m, d = lr.model, lr.data
     m.opt.fused = False
     _set_state(lr, seed=2)
-    forward.fwd(m, d)
+    forward.fwd(m, d, implicit_step_scale)
     other = {f: getattr(d, f).numpy().copy() for f in outputs}
     _set_state(lr, seed=1)
-    forward.fwd(m, d)
+    forward.fwd(m, d, implicit_step_scale)
     ref = {f: _flat(getattr(d, f)) for f in outputs + ["nacon"]}
     residual = _residual(m, d.muscle_dynamics_info)
+    if m.nstlcontact:
+        _check_stateful_contacts_push(m, d)
     for f in outputs:
         getattr(d, f).assign(other[f])
     m.opt.fused = True
@@ -160,6 +194,29 @@ def test_muscles():
     _check_solve(m, _residual(m, d.muscle_dynamics_info), ref_residual)
 
 
+def test_muscles_at_minimum_fiber_length():
+    """
+    The pennated elastic-tendon fibers at their minimum length, where pennation.calc_pennation_angle once jumped to the
+    maximum angle (now the geometry's angle at the clamped length): the fused contraction matches Warp's
+    """
+    lr = _load()
+    m, d = lr.model, lr.data
+    _set_state(lr, seed=6)
+    meta = m.muscle_metadata.numpy()
+    pennated = ~meta["ignore_tendon_compliance"] & (meta["optimal_pennation_angle"] > 1e-8)
+    assert pennated.any(), "the test needs pennated elastic-tendon muscles"
+    state = d.m_state.numpy()
+    state[:, pennated] = meta["min_norm_fiber_length"][pennated]
+    d.m_state.assign(state)
+    fields = MUSCLE_DYNAMICS + ["muscle_length_info"]
+    m.opt.fused = False
+    forward.fwd(m, d)
+    ref = {f: _flat(getattr(d, f)) for f in fields}
+    m.opt.fused = True
+    pipeline.get(m, d).muscles(m, d)
+    _check(d, ref, fields)
+
+
 def test_muscle_passes_write_their_outputs_only():
     """ The substeps' pass writes the dynamics outputs only, the observation pass the observations only """
     lr = _load()
@@ -183,6 +240,14 @@ def test_forces(explicit_gravity):
     assert int(d.nacon.numpy()[0]) > 0 and np.abs(ref["body_F_contact"]).max() > 0.0, "the test needs contacts"
     pipeline.get(m, d).forces(m, d)
     _check(d, ref, FORCES)
+
+
+def test_forces_stateful_contacts(stateful_contacts_path):
+    lr = _load(path=stateful_contacts_path)
+    m, d = lr.model, lr.data
+    ref, _ = _realized(lr, STATEFUL_FORCES)
+    pipeline.get(m, d).forces(m, d)
+    _check(d, ref, STATEFUL_FORCES)
 
 
 @pytest.mark.parametrize("explicit_gravity", [True, False], ids=["gravity-force", "gravity-acceleration"])
@@ -215,10 +280,12 @@ def test_stages_skip_done_worlds():
 
 # --- the pipeline ---
 
-def test_fwd_matches_warp():
-    lr = _load()
+@pytest.mark.parametrize("stateful", [False, True], ids=["model", "stateful-contacts"])
+def test_fwd_matches_warp(stateful, request):
+    lr = _load(path=request.getfixturevalue("stateful_contacts_path") if stateful else None)
     m, d = lr.model, lr.data
-    fields = KINEMATICS + MUSCLE_DYNAMICS + MUSCLE_OBSERVATIONS + FORCES + DYNAMICS + WORLD_OBSERVATIONS
+    fields = KINEMATICS + MUSCLE_DYNAMICS + MUSCLE_OBSERVATIONS + (STATEFUL_FORCES if stateful else FORCES) + \
+        DYNAMICS + WORLD_OBSERVATIONS
     ref, ref_residual = _realized(lr, fields)
     forward.fwd(m, d)
     _check(d, ref, fields)
@@ -238,8 +305,8 @@ def test_unsupported_models_raise():
 def test_reinitialize_rechecks_options():
     """ An unsupported option set after load_model(fused=True) is reported by reinitialize_model, not at capture """
     lr = _load(n_worlds=2)
-    bolt.set_implicit_friction_damping(lr.model, True)
-    with pytest.raises(ValueError, match="implicit friction damping"):
+    lr.model.opt.integrator = bolt.IntegratorType.RK4_FIXED
+    with pytest.raises(ValueError, match="only EULER_ADAPTIVE"):
         bolt.reinitialize_model(lr.model, lr.data)
 
 
@@ -265,8 +332,8 @@ STEP_STATE = ["time", "qpos", "qvel", "m_state", "m_act", "a_act", "step_size", 
 STEP_WORLDS = 64
 
 
-def _step_model():
-    lr = _load(n_worlds=STEP_WORLDS)
+def _step_model(path: str | None = None, implicit: str | None = None):
+    lr = _load(n_worlds=STEP_WORLDS, path=path, implicit=implicit)
     m, d = lr.model, lr.data
     rng = np.random.default_rng(3)
     q = d.qpos.numpy()
@@ -287,17 +354,31 @@ def _steps(m, d, fused: bool, n: int = 1, dt: float = 0.01) -> dict:
         step_mod.increment_next_time(m, d, dt)
         step_mod.step(m, d, realize_state=True)
         attempts += d.steps_attempted.numpy()
-    return {"attempts": attempts, **{f: getattr(d, f).numpy().copy() for f in ["time", "qpos", "qvel", "next_time"]}}
+    fields = ["time", "qpos", "qvel", "next_time"] + (["stl_contact_state"] if m.nstlcontact else [])
+    return {"attempts": attempts, **{f: getattr(d, f).numpy().copy() for f in fields}}
 
 
-def test_step_matches_integrate_adaptive():
+# Each case on its own: the model, the model with stateful contacts, and each implicit damping option
+STEP_CASES = ["model", "stateful-contacts"] + IMPLICIT
+
+
+@pytest.mark.parametrize("case", STEP_CASES)
+def test_step_matches_integrate_adaptive(case, request):
     """
     From the same states, every world reaches next_time with about the same attempt counts on average, and positions
     within ~1e-4 of the largest: the adaptive decisions and stiff contacts amplify last-bit differences (a 1e-7 nudge of
-    the reference's qpos changes the counts in ~70% of the worlds, by up to a few percent of the mean)
+    the reference's qpos changes the counts in ~70% of the worlds, by up to a few percent of the mean).
+    The stateful contacts' anchors are positions too (measured up to 5.6e-4). Their sliding states K are a steep
+    function of the anchors' speeds over the last half step (settle velocity 1 cm/s), so last-bit differences flip a
+    few K entirely: over 12 runs, the fused step's K differ from integrate_adaptive's by more than 0.05 in up to 0.4% of
+    the contacts (by up to 1), as two runs of integrate_adaptive do (its atomics summing in other orders). Hence K
+    within 0.05 but for a few contacts
     """
-    m, d = _step_model()
-    s0 = {f: getattr(d, f).numpy().copy() for f in STEP_STATE}
+    stateful, implicit = case == "stateful-contacts", case if case in IMPLICIT else None
+    m, d = _step_model(request.getfixturevalue("stateful_contacts_path") if stateful else None, implicit)
+    s0 = {f: getattr(d, f).numpy().copy() for f in STEP_STATE + (["stl_contact_state"] if stateful else [])}
+    if stateful:
+        _check_stateful_contacts_push(m, d)
     ref = _steps(m, d, fused=False)
     _restore(d, s0)
     out = _steps(m, d, fused=True)
@@ -305,11 +386,18 @@ def test_step_matches_integrate_adaptive():
     assert abs(out["attempts"].mean() / ref["attempts"].mean() - 1.0) < 0.02
     err = np.abs(out["qpos"].astype(np.float64) - ref["qpos"]).max() / np.abs(ref["qpos"]).max()
     assert err < 1e-3, f"qpos relative difference {err:.2e}"
+    if stateful:
+        x, r = out["stl_contact_state"].astype(np.float64), ref["stl_contact_state"]
+        err = np.abs(x[..., 1:] - r[..., 1:]).max() / np.abs(r[..., 1:]).max()
+        assert err < 1e-3, f"stateful contact anchor relative difference {err:.2e}"
+        off = (np.abs(x[..., 0] - r[..., 0]) > 0.05).mean()
+        assert off < 0.02, f"stateful contact sliding states off by more than 0.05: {off:.1%}"
 
 
-def test_step_many_steps():
+@pytest.mark.parametrize("implicit", [None] + IMPLICIT)
+def test_step_many_steps(implicit):
     """ Ten steps: finite, on time, and the attempt counts close to integrate_adaptive's """
-    m, d = _step_model()
+    m, d = _step_model(implicit=implicit)
     s0 = {f: getattr(d, f).numpy().copy() for f in STEP_STATE}
     counts = {}
     for fused in (False, True):
@@ -321,14 +409,16 @@ def test_step_many_steps():
     assert abs(counts[True] / counts[False] - 1.0) < 0.05
 
 
-def test_step_leaves_state_realized():
+@pytest.mark.parametrize("stateful", [False, True], ids=["model", "stateful-contacts"])
+def test_step_leaves_state_realized(stateful, request):
     """
     The step's derivatives and observations are those of a Warp fwd of its final state (the observations by the
     observation pass, after substeps that skipped them)
     """
-    m, d = _step_model()
+    m, d = _step_model(request.getfixturevalue("stateful_contacts_path") if stateful else None)
     _steps(m, d, fused=True)
-    fields = MUSCLE_DYNAMICS + MUSCLE_OBSERVATIONS + FORCES + DYNAMICS + WORLD_OBSERVATIONS + ["mob_X_GB", "body_V_GB"]
+    fields = MUSCLE_DYNAMICS + MUSCLE_OBSERVATIONS + (STATEFUL_FORCES if stateful else FORCES) + DYNAMICS + \
+        WORLD_OBSERVATIONS + ["mob_X_GB", "body_V_GB"]
     stepped = {f: _flat(getattr(d, f)) for f in fields}
     stepped_residual = _residual(m, d.muscle_dynamics_info)
     m.opt.fused = False
@@ -345,6 +435,106 @@ def test_step_leaves_state_realized():
 def test_step_in_graph():
     """ The fused step captures into a CUDA graph (its capture_while loop included) and replays like eager steps """
     m, d = _step_model()
+    s0 = {f: getattr(d, f).numpy().copy() for f in STEP_STATE}
+    eager = _steps(m, d, fused=True, n=3)
+    _restore(d, s0)
+    with wp.ScopedCapture() as capture:
+        step_mod.increment_next_time(m, d, 0.01)
+        step_mod.step(m, d)
+    _restore(d, s0)
+    for _ in range(3):
+        wp.capture_launch(capture.graph)
+    np.testing.assert_array_equal(d.time.numpy(), eager["time"])
+    np.testing.assert_array_equal(d.qpos.numpy(), eager["qpos"])
+
+
+# --- implicit damping ---
+
+def _check_implicit_matters(lr, implicit: str, ref: dict):
+    """ The reference's accelerations are not the explicit ones (state 1 still realized): the test checks something """
+    m, d = lr.model, lr.data
+    m.opt.fused = False
+    setattr(m.opt, implicit, False)
+    forward.fwd(m, d)
+    explicit = _flat(d.qacc)
+    setattr(m.opt, implicit, True)
+    m.opt.fused = True
+    assert np.abs(explicit - ref["qacc"]).max() > 100.0 * RTOL * np.abs(ref["qacc"]).max()
+
+
+def test_forces_implicit_friction_damping():
+    """ The ground contacts' damping matrices, summed per body """
+    lr = _load(implicit="implicit_friction_damping")
+    m, d = lr.model, lr.data
+    fields = FORCES + ["body_C_contact"]
+    ref, _ = _realized(lr, fields)
+    assert np.abs(ref["body_C_contact"]).max() > 0.0, "the test needs ground contacts"
+    pipeline.get(m, d).forces(m, d)
+    _check(d, ref, fields)
+
+
+@pytest.mark.parametrize("scale", [1.0, 0.5])
+@pytest.mark.parametrize("implicit", IMPLICIT)
+def test_dynamics_implicit(implicit, scale):
+    lr = _load(implicit=implicit)
+    m, d = lr.model, lr.data
+    ref, _ = _realized(lr, DYNAMICS, implicit_step_scale=scale)
+    pipeline.get(m, d).dynamics(m, d, implicit_step_scale=scale)
+    _check(d, ref, DYNAMICS)
+    _check_implicit_matters(lr, implicit, ref)
+
+
+@pytest.mark.parametrize("scale", [1.0, 0.5])
+@pytest.mark.parametrize("implicit", IMPLICIT)
+def test_fwd_implicit(implicit, scale):
+    lr = _load(implicit=implicit)
+    m, d = lr.model, lr.data
+    fields = KINEMATICS + MUSCLE_DYNAMICS + FORCES + DYNAMICS + WORLD_OBSERVATIONS + ["body_C_contact"]
+    ref, _ = _realized(lr, fields, implicit_step_scale=scale)
+    forward.fwd(m, d, implicit_step_scale=scale)
+    _check(d, ref, fields)
+
+
+def _last_step_sizes(m, d) -> np.ndarray:
+    """ Each world's last attempt's step size h, from the attempts' scratch (bolt::AttemptScratch: y0, y1, t1, h) """
+    # bolt::State's floats: time, qpos, qvel, m_state, m_act, a_act, stl_contact_state (each array at least 1 long)
+    state = 1 + m.nq + m.nv + 2 * m.nmuscle + max(m.nactuator, 1) + 3 * max(m.nstlcontact, 1)
+    scratch = pipeline.get(m, d)._attempt_scratch.numpy().view(np.float32).reshape(d.nworld, -1)
+    return scratch[:, 2 * state + 1].copy()
+
+
+@pytest.mark.parametrize("implicit", IMPLICIT)
+def test_step_implicit_leaves_state_realized(implicit):
+    """
+    As test_step_leaves_state_realized, with implicit damping: the dynamics are those of each world's last attempt's
+    step (integrate_adaptive's last fwd), which d.actual_step_size no longer holds for the worlds done early
+    """
+    m, d = _step_model(implicit=implicit)
+    _steps(m, d, fused=True)
+    fields = MUSCLE_DYNAMICS + FORCES + DYNAMICS + WORLD_OBSERVATIONS + ["mob_X_GB", "body_V_GB", "body_C_contact"]
+    stepped = {f: _flat(getattr(d, f)) for f in fields}
+    actual_step_size = d.actual_step_size.numpy().copy()
+    h = _last_step_sizes(m, d)
+    assert (h > 0.0).all() and (actual_step_size[actual_step_size > 0.0] == h[actual_step_size > 0.0]).all()
+    m.opt.fused = False
+    d.actual_step_size.assign(h)
+    forward.fwd(m, d)
+    for f in fields:
+        x = _flat(getattr(d, f))
+        err = np.abs(stepped[f] - x).max() / max(np.abs(x).max(), 1e-12)
+        rtol = RTOL_FIBER_VELOCITY if f in FIBER_VELOCITY_FIELDS else 1e-4
+        assert err < rtol, f"{f}: relative difference {err:.2e} from a fresh fwd"
+
+
+def test_step_implicit_in_graph():
+    """
+    Implicit friction damping turned on after load_model(fused=True): reinitialize_model rebuilds the kernels with it,
+    and the step captures into a graph and replays like eager steps
+    """
+    m, d = _step_model()
+    bolt.set_implicit_friction_damping(m, True)
+    bolt.reinitialize_model(m, d)
+    assert pipeline.get(m, d).implicit
     s0 = {f: getattr(d, f).numpy().copy() for f in STEP_STATE}
     eager = _steps(m, d, fused=True, n=3)
     _restore(d, s0)

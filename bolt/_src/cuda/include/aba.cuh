@@ -57,11 +57,12 @@ template <int ND> __device__ inline void store_cols_6n(const typename DofMat<ND>
     }
 }
 
-// inertia._articulated_inertia_body after the children were added to P: P+, and G, DI stored by column. armature: the
-// dofs' (explicit damping only: implicit_damping would add h damping to D's diagonal the same way)
-template <int ND>
+// inertia._articulated_inertia_body after the children were added to P: P+, and G, DI stored by column. armature,
+// damping: the dofs'. IMPLICIT_DAMPING (m.opt.implicit_damping) adds h damping to D's diagonal after the armature
+template <int ND, bool IMPLICIT_DAMPING>
 __device__ inline ArticulatedInertia abi_body(const ArticulatedInertia& P, const spatial_vector* __restrict__ H_cols,
-                                              const float* armature, spatial_vector* G_out, spatial_vector* DI_out) {
+                                              const float* armature, const float* damping, float h,
+                                              spatial_vector* G_out, spatial_vector* DI_out) {
     typedef typename DofMat<ND>::m6n m6n;
     typedef typename DofMat<ND>::mnn mnn;
     m6n H = load_cols<ND>(H_cols);
@@ -77,7 +78,10 @@ __device__ inline ArticulatedInertia abi_body(const ArticulatedInertia& P, const
     }
     mnn D = wp::mul(wp::transpose(H), PH);
 #pragma unroll
-    for (int i = 0; i < ND; ++i) D.data[i][i] += armature[i];
+    for (int i = 0; i < ND; ++i) {
+        D.data[i][i] += armature[i];
+        if (IMPLICIT_DAMPING) D.data[i][i] += h * damping[i];
+    }
     mnn DI = invert(D);
     m6n G = wp::mul(PH, DI);
     mat66 G_PH_T = wp::mul(G, wp::transpose(PH));

@@ -2,7 +2,8 @@
 The static description of a model's skeleton that the fused kernels are generated from: the tree's topology (levels,
 parents, children), each mobilizer's type and addresses and the function counts.
 Numerical parameters (transforms, masses, function coefficients, ...) are not baked in: the kernels read them from the
-Model's arrays, so editing them after loading still takes effect, and the options are kernel arguments.
+Model's arrays, so editing them after loading still takes effect, and the options are kernel arguments, except implicit
+damping (m.opt.implicit_damping, implicit_friction_damping), which selects the dynamics' code.
 """
 
 from __future__ import annotations
@@ -47,6 +48,8 @@ class SkeletonSpec:
     sub_adr: tuple  # the children by parent id (the roots are ground's), ascending, as CSR
     sub_children: tuple
     ground_self_parent: bool
+    implicit_damping: bool  # h dof_damping on D's diagonal
+    implicit_friction_damping: bool  # h body_C_contact in the articulated inertias
     worlds_per_block: int = WORLDS_PER_BLOCK
 
     def key(self) -> str:
@@ -114,13 +117,19 @@ def spec_from_model(m, d) -> SkeletonSpec:
         aba_adr=tuple(aba_adr), aba_children=tuple(aba_children),
         sub_adr=tuple(sub_adr), sub_children=tuple(sub_children),
         ground_self_parent=bool(parent[0] == 0),
+        implicit_damping=bool(m.opt.implicit_damping),
+        implicit_friction_damping=bool(m.opt.implicit_friction_damping),
     )
+
+
+def _bool(v: bool) -> str:
+    return "true" if v else "false"
 
 
 def _arr(ctype: str, name: str, values) -> str:
     values = list(values) or [0]
     if ctype == "bool":
-        body = ", ".join("true" if v else "false" for v in values)
+        body = ", ".join(_bool(v) for v in values)
     else:
         body = ", ".join(str(int(v)) for v in values)
     return f"__device__ const {ctype} {name}[{len(values)}] = {{{body}}};"
@@ -138,7 +147,9 @@ def generate_source(spec: SkeletonSpec) -> str:
         f"constexpr int NFN = {s.nfunctions}, NCST = {s.ncst}, NSCR = {s.nscratch}, WPB = {s.worlds_per_block};",
         f"constexpr int NLINFN = {s.nlinearfn}, NCONSTFN = {s.nconstfn}, NPOLYFN = {s.npolyfn}, "
         f"NSPLINEFN = {s.nsplinefn};",
-        f"constexpr bool GROUND_SELF_PARENT = {'true' if s.ground_self_parent else 'false'};",
+        f"constexpr bool GROUND_SELF_PARENT = {_bool(s.ground_self_parent)};",
+        f"constexpr bool IMPLICIT_DAMPING = {_bool(s.implicit_damping)}, "
+        f"IMPLICIT_FRICTION_DAMPING = {_bool(s.implicit_friction_damping)};",
         f"constexpr int LEV_OFF[{len(s.lev_off)}] = {{{', '.join(map(str, s.lev_off))}}};",
         _arr("int", "LEVEL", [next(l for l in range(len(s.lev_off) - 1) if s.lev_off[l] <= b < s.lev_off[l + 1])
                               for b in range(s.nbody)]),

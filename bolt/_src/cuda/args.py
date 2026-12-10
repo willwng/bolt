@@ -44,19 +44,23 @@ MUS = [
 FRC = [
     ("d", "integration_done"), ("d", "qpos"), ("d", "qvel"), ("d", "a_act"), ("d", "mob_X_GB"), ("d", "body_V_GB"),
     ("d", "qfrc_muscle"), ("d", "body_F_muscle"), ("d", "body_F_applied"), ("d", "ufrc_applied"),
+    ("d", "stl_contact_state"),
     ("m", "geom_X_loc"), ("m", "geom_size"), ("m", "geom_friction"), ("m", "geom_stiffness"),
     ("m", "geom_dissipation"), ("m", "geom_transition_velocity"), ("m", "geom_priority"),
     ("m", "body_mass"), ("m", "body_mass_center"), ("m", "qpos_spring_rest"), ("m", "dof_stiffness"),
-    ("m", "dof_damping"), ("m", "coordinate_limit_force"), ("m", "actuator_metadata"),
+    ("m", "dof_damping"), ("m", "coordinate_limit_force"), ("m", "actuator_metadata"), ("m", "stl_contact"),
+    ("m", "site_offset"),
     ("d", "body_F_gravity"), ("d", "body_F_contact"), ("d", "body_F"), ("d", "ufrc_spring"), ("d", "ufrc_damper"),
     ("d", "ufrc_limit"), ("d", "ufrc_actuator"), ("d", "ufrc_muscle"), ("d", "ufrc_total"),
+    ("d", "stl_contact_state_dot"), ("d", "body_C_contact"),
 ]
 
 # bolt::DynArgs (include/skeleton.cuh)
 DYN = [
     ("d", "integration_done"), ("d", "ufrc_total"), ("d", "body_F"), ("d", "body_Mk_G"), ("d", "mob_phi"),
-    ("d", "mob_H"), ("d", "mob_coriolis_acc"), ("d", "body_gyro_force"),
-    ("m", "dof_armature"),
+    ("d", "mob_H"), ("d", "mob_coriolis_acc"), ("d", "body_gyro_force"), ("d", "actual_step_size"),
+    ("d", "body_C_contact"),
+    ("m", "dof_armature"), ("m", "dof_damping"),
     ("d", "mob_G"), ("d", "mob_DI"), ("d", "body_articulated_centrifugal_force"), ("d", "qacc"), ("d", "body_A_GB"),
 ]
 
@@ -64,9 +68,11 @@ DYN = [
 INT = [
     ("d", "time"), ("d", "qpos"), ("d", "qvel"), ("d", "m_state"), ("d", "m_act"), ("d", "a_act"), ("d", "qacc"),
     ("d", "m_state_dot"), ("d", "m_act_dot"), ("d", "a_act_dot"), ("d", "a_excitations"), ("d", "qfrc_muscle"),
+    ("d", "stl_contact_state"), ("d", "stl_contact_state_dot"),
     ("d", "next_time"), ("d", "step_size"), ("d", "prev_error"), ("d", "step_accepted"), ("d", "steps_attempted"),
     ("d", "actual_step_size"), ("d", "error"), ("d", "integration_done"),
     ("m", "muscle_metadata"), ("m", "actuator_metadata"), ("opt", "qvel_weights"), ("opt", "z_weights"),
+    ("m", "stl_contact"),
 ]
 
 _STRUCTS: dict = {}

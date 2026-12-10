@@ -85,8 +85,11 @@ struct DynArgs {
     const spatial_vector* mob_H;
     const spatial_vector* mob_coriolis_acc;
     const spatial_vector* body_gyro_force;
+    const float* actual_step_size;  // (implicit damping)
+    const mat66* body_C_contact;    // (implicit friction damping)
     // Model
     const float* dof_armature;
+    const float* dof_damping;  // (implicit damping)
     // Data out. Not the articulated-body intermediates body_P, body_PPlus, body_eps and body_zPlus, which only the
     // per-stage kernels read: here they stay in registers and shared memory
     spatial_vector* mob_G;
@@ -484,17 +487,31 @@ template <bool OBS> __device__ inline void kin_kernel(const KinArgs& a, int nwor
 
 // --- dynamics ---
 
-// One body's ABI step, dispatched on its dof count
+// One body's ABI step, dispatched on its dof count (h: the implicit damping's step)
 __device__ inline ArticulatedInertia abi_dispatch(int ndof, const ArticulatedInertia& P, const spatial_vector* H,
-                                                  const float* arm, spatial_vector* G, spatial_vector* DI) {
+                                                  const float* arm, const float* damp, float h, spatial_vector* G,
+                                                  spatial_vector* DI) {
+    constexpr bool ID = model::IMPLICIT_DAMPING;
     switch (ndof) {
-        case 1: return abi_body<1>(P, H, arm, G, DI);
-        case 2: return abi_body<2>(P, H, arm, G, DI);
-        case 3: return abi_body<3>(P, H, arm, G, DI);
-        case 4: return abi_body<4>(P, H, arm, G, DI);
-        case 6: return abi_body<6>(P, H, arm, G, DI);
+        case 1: return abi_body<1, ID>(P, H, arm, damp, h, G, DI);
+        case 2: return abi_body<2, ID>(P, H, arm, damp, h, G, DI);
+        case 3: return abi_body<3, ID>(P, H, arm, damp, h, G, DI);
+        case 4: return abi_body<4, ID>(P, H, arm, damp, h, G, DI);
+        case 6: return abi_body<6, ID>(P, H, arm, damp, h, G, DI);
         default: return abi_body_nodof(P);
     }
+}
+
+// inertia._initialize_articulated_inertia's implicit contact damping: the body's contact damping matrix scaled by the
+// step h, as an articulated inertia (its blocks [[J, F], [., M]])
+__device__ inline ArticulatedInertia contact_damping_inertia(float h, const mat66& C) {
+    mat33 J, F, unused, M;
+    extract_33_blocks(wp::mul(h, C), J, F, unused, M);
+    ArticulatedInertia out;
+    out.M = M;
+    out.J = J;
+    out.F = F;
+    return out;
 }
 
 __device__ inline spatial_vector inward_dispatch(int ndof, const spatial_vector& z, const float* f,
@@ -539,10 +556,12 @@ __device__ inline void warp_copy(T* __restrict__ dst, const T* __restrict__ src,
 }
 
 // The articulated-body solve of a world (lane b: body b, s: the world's shared memory):
-// realize_articulated_body_inertia, then calc_udot's solve_udot. Explicit damping only. Writes qacc; with OBSERVE
-// also the intermediates only the user API and post-processing read (mob_G, mob_DI,
-// body_articulated_centrifugal_force, body_A_GB), which the substeps skip
-template <bool OBSERVE> __device__ inline void dyn_world(const DynArgs& a, int w, int b, DynShared& s) {
+// realize_articulated_body_inertia, then calc_udot's solve_udot. Writes qacc; with OBSERVE also the intermediates only
+// the user API and post-processing read (mob_G, mob_DI, body_articulated_centrifugal_force, body_A_GB), which the
+// substeps skip. With implicit damping (model::IMPLICIT_DAMPING, IMPLICIT_FRICTION_DAMPING): for a step of
+// implicit_step_scale * actual_step_size
+template <bool OBSERVE>
+__device__ inline void dyn_world(const DynArgs& a, int w, int b, DynShared& s, float implicit_step_scale) {
     // The ground (body 0, the only body of level 0) has no dofs and no parent: the sweeps skip it
     const bool active = b > 0 && b < model::NB;
     const int lev = active ? model::LEVEL[b] : -1;
@@ -558,11 +577,20 @@ template <bool OBSERVE> __device__ inline void dyn_world(const DynArgs& a, int w
     spatial_vector* G = s.G + dadr;
     spatial_vector* DI = s.DI + dadr;
 
+    float h = 0.0f;  // the implicit damping's step
+    if constexpr (model::IMPLICIT_DAMPING || model::IMPLICIT_FRICTION_DAMPING)
+        h = a.actual_step_size[w] * implicit_step_scale;
+
     spatial_vector z, coriolis;  // z: the inward pass's start
     {  // (P's scope: its registers are free for the solve)
-        // _initialize_articulated_inertia (loaded first, with the copies' loads in flight)
+        // _initialize_articulated_inertia (loaded first, with the copies' loads in flight): M, + h C with implicit
+        // friction damping
         ArticulatedInertia P;
-        if (active) P = spatial_to_articulated(a.body_Mk_G[bw]);
+        if (active) {
+            P = spatial_to_articulated(a.body_Mk_G[bw]);
+            if constexpr (model::IMPLICIT_FRICTION_DAMPING)
+                P = articulated_add(P, contact_damping_inertia(h, a.body_C_contact[bw]));
+        }
         warp_copy<model::NV>(s.H, a.mob_H + w * model::NV, b);
         warp_copy<model::NV>(s.ufrc, a.ufrc_total + w * model::NV, b);
         if (b == 0) s.A[0] = a.body_A_GB[w * model::NB];  // the ground's: -gravity without explicit gravity
@@ -572,7 +600,8 @@ template <bool OBSERVE> __device__ inline void dyn_world(const DynArgs& a, int w
             if (lev == l) {
                 for (int k = child_begin; k < child_end; ++k)
                     P = articulated_add(P, s.PPlus_shifted[model::ABA_CHILDREN[k]]);
-                ArticulatedInertia PPlus = abi_dispatch(ndof, P, H, a.dof_armature + dadr, G, DI);
+                ArticulatedInertia PPlus = abi_dispatch(ndof, P, H, a.dof_armature + dadr, a.dof_damping + dadr, h,
+                                                        G, DI);
                 s.PPlus_shifted[b] = articulated_shift(PPlus, phi);
             }
         });
@@ -610,11 +639,13 @@ template <bool OBSERVE> __device__ inline void dyn_world(const DynArgs& a, int w
     }
 }
 
-template <bool OBSERVE> __device__ inline void dyn_kernel(const DynArgs& a, int nworld) {
+template <bool OBSERVE>
+__device__ inline void dyn_kernel(const DynArgs& a, int nworld, float implicit_step_scale) {
     __shared__ __align__(16) unsigned char storage[sizeof(DynShared) * model::WPB];
     const int w = blockIdx.x * model::WPB + threadIdx.x / 32;
     if (w >= nworld || a.integration_done[w]) return;
-    dyn_world<OBSERVE>(a, w, threadIdx.x % 32, reinterpret_cast<DynShared*>(storage)[threadIdx.x / 32]);
+    dyn_world<OBSERVE>(a, w, threadIdx.x % 32, reinterpret_cast<DynShared*>(storage)[threadIdx.x / 32],
+                       implicit_step_scale);
 }
 
 }  // namespace bolt

@@ -219,18 +219,14 @@ __device__ inline ContractionOut contraction(const MuscleMetadata& mm, float pat
     }
 
     const float min_norm_fiber_length = mm.min_norm_fiber_length;
-    // pennation.calc_pennation_angle
+    // pennation.calc_pennation_angle, the geometry at the clamped length so the angle is continuous at the minimum
     float pennation_angle = 0.0f;
     if (mm.optimal_pennation_angle > 1e-8f) {
-        if (norm_fiber_length > min_norm_fiber_length) {
-            float h = mm.optimal_fiber_length * sinf(mm.optimal_pennation_angle);
-            float max_sin = sinf(M_MAX_PENNATION_ANGLE);
-            float fl = norm_fiber_length * mm.optimal_fiber_length;
-            float sin_phi = h / fl;
-            pennation_angle = sin_phi < max_sin ? asinf(sin_phi) : M_MAX_PENNATION_ANGLE;
-        } else {
-            pennation_angle = M_MAX_PENNATION_ANGLE;
-        }
+        float h = mm.optimal_fiber_length * sinf(mm.optimal_pennation_angle);
+        float max_sin = sinf(M_MAX_PENNATION_ANGLE);
+        float fl = fmaxf(norm_fiber_length, min_norm_fiber_length) * mm.optimal_fiber_length;
+        float sin_phi = h / fl;
+        pennation_angle = sin_phi < max_sin ? asinf(sin_phi) : M_MAX_PENNATION_ANGLE;
     }
     float cos_pa = cosf(pennation_angle);
     float sin_pa = sinf(pennation_angle);

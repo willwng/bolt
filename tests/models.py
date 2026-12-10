@@ -21,3 +21,42 @@ FN_PATH_FILE = os.path.join(MODELS_DIR, "example_model_fn.xml")
 
 # Pelvis height at which each model stands with its contacts engaged by ~5 mm
 STANDING_PELVIS_HEIGHT = {"example_model": 1.033, "example_model2": 0.915, "hamner_model": 0.973}
+
+# The stateful contacts' stations: SprinterExp's (msk_envs), on the right toes and heel, mirrored on the left foot
+_STATEFUL_CONTACT_STATIONS = [("toes", (0.0699, -0.0299, -0.0286)), ("calcn", (0.1499, -0.0282, 0.0)),
+                              ("calcn", (0.1499, -0.0282, -0.0227)), ("calcn", (0.0, 0.0, 0.0))]
+_STATEFUL_CONTACT = """
+                <StatefulHalfspaceContact name="{name}">
+                    <radius>0.02</radius>
+                    <stiffness>1000000.0</stiffness>
+                    <normal_viscosity>0.0725</normal_viscosity>
+                    <friction_elasticity>20000</friction_elasticity>
+                    <friction_viscosity>282.842712474619</friction_viscosity>
+                    <settle_velocity>0.01</settle_velocity>
+                    <initial_mu_static>0.95</initial_mu_static>
+                    <initial_mu_kinetic>0.5</initial_mu_kinetic>
+                    <Station name="station">
+                        <socket_parent_frame>/bodyset/{body}</socket_parent_frame>
+                        <location>{x} {y} {z}</location>
+                    </Station>
+                </StatefulHalfspaceContact>"""
+
+
+def stateful_contact_model(out_dir: str) -> str:
+    """
+    Writes a copy of FN_PATH_MODEL (so FN_PATH_FILE applies) with Bolt's StatefulHalfspaceContacts (a BoltOnlySet) at
+    four of each foot's contact spheres, next to its Hunt-Crossley contacts. Returns the path.
+    """
+    contacts = "".join(_STATEFUL_CONTACT.format(name=f"{side}_foot_{i}", body=f"{body}_{side[0]}", x=x, y=y,
+                                                z=z if side == "right" else -z)
+                       for side in ("right", "left") for i, (body, (x, y, z)) in enumerate(_STATEFUL_CONTACT_STATIONS))
+    with open(model_path(FN_PATH_MODEL)) as f:
+        text = f.read()
+    end = "</ForceSet>"
+    assert text.count(end) == 1
+    text = text.replace(end, f"{end}\n        <BoltOnlySet>\n            <objects>{contacts}\n            </objects>\n"
+                             f"        </BoltOnlySet>")
+    out_path = os.path.join(out_dir, f"{FN_PATH_MODEL}_stateful_contacts.osim")
+    with open(out_path, "w") as f:
+        f.write(text)
+    return out_path

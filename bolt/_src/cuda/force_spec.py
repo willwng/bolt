@@ -1,9 +1,10 @@
 """
 The static description of a model's forces that the fused force kernel is generated from: the geoms and the
 candidate pairs of the collision broadphase (the Model's filtered nxn pairs, their geoms ordered by type as the
-broadphase orders them, and the pairs sorted by type pair, so the kernel's rounds of 32 pairs hardly diverge), and
-each dof's limit forces and actuators. Parameters (geom sizes and contact properties, stiffnesses, limit ranges, ...)
-are read from the Model's arrays.
+broadphase orders them, and the pairs sorted by type pair, so the kernel's rounds of 32 pairs hardly diverge), the
+stateful contacts' bodies and sites, each dof's limit forces and actuators, and whether the dynamics need the contacts'
+friction damping (implicit friction damping). Parameters (geom sizes and contact properties, stiffnesses, limit
+ranges, the stateful contacts' planes and parameters, ...) are read from the Model's arrays.
 """
 
 from __future__ import annotations
@@ -36,10 +37,13 @@ class ForceSpec:
     geom_type: tuple
     pair_g1: tuple
     pair_g2: tuple
+    stl_body: tuple
+    stl_site: tuple
     lim_adr: tuple  # nv + 1 offsets into lim_id
     lim_id: tuple
     act_adr: tuple  # nv + 1 offsets into act_id
     act_id: tuple
+    implicit_friction_damping: bool  # the ground contacts' friction damping matrices (body_C_contact)
     worlds_per_block: int
 
     def key(self) -> str:
@@ -51,12 +55,10 @@ def check_supported(m, d) -> list[str]:
     out = []
     if not d.qpos.device.is_cuda:
         out.append("CPU device")
-    if m.nstlcontact:
-        out.append("stateful contacts")
+    if m.nstlcontact and (m.site_moving_fnadr.numpy()[m.stl_contact.numpy()["siteid"], 0] >= 0).any():
+        out.append("stateful contacts on moving sites")
     if m.nswingtwist:
         out.append("swing-twist limits")
-    if m.opt.implicit_friction_damping:
-        out.append("implicit friction damping")
     gt = m.geom_type.numpy()
     pairs = {tuple(sorted((GeomType(int(gt[a])), GeomType(int(gt[b]))))) for a, b in m.nxn_geom_pair_filtered.numpy()}
     if pairs - SUPPORTED_PAIRS:
@@ -87,6 +89,7 @@ def spec_from_model(m, d) -> ForceSpec:
     lim_adr, lim_id = _csr(m.nv, [(int(lf["dof_adr"]), i) for i, lf in enumerate(lims)])
     acts = m.actuator_metadata.numpy() if m.nactuator else []
     act_adr, act_id = _csr(m.nv, [(int(am["coordinate"]), i) for i, am in enumerate(acts)])
+    stl = m.stl_contact.numpy() if m.nstlcontact else []
 
     per_world = 32 * m.ngeom + 8 * m.nv + 4 * (m.nlimitforce + m.nactuator) + 64
     return ForceSpec(
@@ -97,7 +100,9 @@ def spec_from_model(m, d) -> ForceSpec:
         ndof=tuple(int(x) for x in m.mob_dofnum.numpy()),
         geom_body=tuple(int(x) for x in gb), geom_type=tuple(int(x) for x in gt),
         pair_g1=tuple(a for a, _ in pairs), pair_g2=tuple(b for _, b in pairs),
+        stl_body=tuple(int(c["bodyid"]) for c in stl), stl_site=tuple(int(c["siteid"]) for c in stl),
         lim_adr=lim_adr, lim_id=lim_id, act_adr=act_adr, act_id=act_id,
+        implicit_friction_damping=bool(m.opt.implicit_friction_damping),
         worlds_per_block=max(1, min(8, SHARED_BUDGET // per_world)),
     )
 
@@ -116,10 +121,13 @@ def generate_source(spec: ForceSpec) -> str:
         "#include \"builtin.h\"",
         "namespace fmodel {",
         f"constexpr int NB = {s.nbody}, NQ = {s.nq}, NV = {s.nv}, NGEOM = {len(s.geom_body)}, "
-        f"NPAIR = {len(s.pair_g1)}, NLIMIT = {s.nlimit}, NACT = {s.nact}, WPB = {s.worlds_per_block};",
+        f"NPAIR = {len(s.pair_g1)}, NSTL = {len(s.stl_body)}, NLIMIT = {s.nlimit}, NACT = {s.nact}, "
+        f"WPB = {s.worlds_per_block};",
+        f"constexpr bool IMPLICIT_FRICTION_DAMPING = {'true' if s.implicit_friction_damping else 'false'};",
         _arr("TYPE", s.mob_type), _arr("QADR", s.qadr), _arr("DADR", s.dadr), _arr("NDOF", s.ndof),
         _arr("GEOM_BODY", s.geom_body), _arr("GEOM_TYPE", s.geom_type),
-        _arr("PAIR_G1", s.pair_g1), _arr("PAIR_G2", s.pair_g2),
+        _arr("PAIR_G1", s.pair_g1), _arr("PAIR_G2", s.pair_g2), _arr("STL_BODY", s.stl_body),
+        _arr("STL_SITE", s.stl_site),
         _arr("LIM_ADR", s.lim_adr), _arr("LIM_ID", s.lim_id), _arr("ACT_ADR", s.act_adr), _arr("ACT_ID", s.act_id),
         "}  // namespace fmodel",
         "#include \"force_kernel.cuh\"",

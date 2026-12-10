@@ -1,11 +1,13 @@
 // The fused force kernel: one warp per world. Collision of the model's candidate geom pairs and their Hunt-Crossley
-// forces (lanes over pairs, then summed per body in pair order instead of with atomics), gravity, joint springs and
-// dampers, coordinate limit forces, actuators, the muscles' generalized forces in mobility space (N^T qfrc_muscle),
-// and the body / mobility force totals. Mirrors realize_forces (forces.py, hunt_crossley.py, limit_force.py,
-// actuators.py) with collision_driver.collision before it.
+// forces (lanes over pairs, then summed per body in pair order instead of with atomics), the stateful contacts (lanes
+// over contacts, summed the same way), gravity, joint springs and dampers, coordinate limit forces, actuators, the
+// muscles' generalized forces in mobility space (N^T qfrc_muscle), the body / mobility force totals, and with implicit
+// friction damping the bodies' ground contact damping matrices (body_C_contact, for the dynamics). Mirrors
+// realize_forces (forces.py, hunt_crossley.py, stateful_contacts.py, limit_force.py, actuators.py) with
+// collision_driver.collision before it.
 //
-// Include after the generated model header (namespace fmodel: sizes, geom and pair tables, the per-dof limit and
-// actuator lists).
+// Include after the generated model header (namespace fmodel: sizes, geom and pair tables, the stateful contacts'
+// bodies and sites, the per-dof limit and actuator lists).
 #pragma once
 
 #include "contacts.cuh"
@@ -46,6 +48,7 @@ struct FrcArgs {
     const spatial_vector* body_F_muscle;
     const spatial_vector* body_F_applied;
     const float* ufrc_applied;
+    const vec3* stl_contact_state;
     // Model
     const transform* geom_X_loc;
     const vec3* geom_size;
@@ -61,6 +64,8 @@ struct FrcArgs {
     const float* dof_damping;
     const CoordinateLimitForce* coordinate_limit_force;
     const ActuatorMetadata* actuator_metadata;
+    const StatefulContact* stl_contact;
+    const vec3* site_offset;
     // Data out
     spatial_vector* body_F_gravity;
     spatial_vector* body_F_contact;
@@ -71,6 +76,8 @@ struct FrcArgs {
     float* ufrc_actuator;
     float* ufrc_muscle;
     float* ufrc_total;
+    vec3* stl_contact_state_dot;
+    mat66* body_C_contact;  // (implicit friction damping)
 };
 
 struct FrcShared {
@@ -118,6 +125,39 @@ template <unsigned N>
 __device__ inline wp::vec_t<N, float> shfl(const wp::vec_t<N, float>& v, int src) {
     wp::vec_t<N, float> out;
     for (unsigned i = 0; i < N; ++i) out.c[i] = __shfl_sync(0xffffffffu, v.c[i], src);
+    return out;
+}
+
+__device__ inline mat33 shfl(const mat33& m, int src) {
+    mat33 out;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) out.data[i][j] = __shfl_sync(0xffffffffu, m.data[i][j], src);
+    return out;
+}
+
+// A body's contact damping matrix (hunt_crossley's body_C_contact): the sum of its ground contacts'
+// math.point_damper_matrix [[TL, TR], [TR^T, C]], by block (the sum of the TR^T is the transpose of the TRs' sum)
+struct ContactDamping {
+    mat33 TL, TR, C;
+};
+
+// Adds math.point_damper_matrix(r, C)
+__device__ inline void add_point_damper(ContactDamping& K, const vec3& r, const mat33& C) {
+    const mat33 rx = wp::skew(r);
+    K.TL = wp::add(K.TL, wp::mul(wp::mul(wp::transpose(rx), C), rx));
+    K.TR = wp::add(K.TR, wp::mul(rx, C));
+    K.C = wp::add(K.C, C);
+}
+
+__device__ inline mat66 damping_matrix(const ContactDamping& K) {
+    mat66 out;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            out.data[i][j] = K.TL.data[i][j];
+            out.data[i][j + 3] = K.TR.data[i][j];
+            out.data[i + 3][j] = K.TR.data[j][i];
+            out.data[i + 3][j + 3] = K.C.data[i][j];
+        }
     return out;
 }
 
@@ -220,8 +260,10 @@ __device__ inline void forces_world(const FrcArgs& a, int w, int lane, FrcShared
 
     // Candidate pairs, 32 at a time (sorted by type pair, so a round's lanes mostly run the same collision): their
     // contacts and Hunt-Crossley forces, each pushing contact's forces on its two bodies computed by its lane, then
-    // broadcast to the bodies' lanes (lane = body) and added in pair order: deterministic sums, without atomics
+    // broadcast to the bodies' lanes (lane = body) and added in pair order: deterministic sums, without atomics. With
+    // implicit friction damping, the ground contacts' damping matrices the same way, to the moving body's lane
     spatial_vector contact;
+    ContactDamping damping;
     for (int base = 0; base < fmodel::NPAIR; base += 32) {
         const int p = base + lane;
         int n = 0, b1 = 0, b2 = 0;
@@ -240,12 +282,17 @@ __device__ inline void forces_world(const FrcArgs& a, int w, int lane, FrcShared
         for (int k = 0; k < 2; ++k) {  // the pairs' first contacts, then their second ones (in pair order within each)
             spatial_vector F1, F2;
             vec3 force;
+            int moving = -1;  // a ground contact's other body (implicit friction damping)
+            if (fmodel::IMPLICIT_FRICTION_DAMPING && (b1 == 0) != (b2 == 0)) moving = b1 == 0 ? b2 : b1;
+            mat33 C;
             const bool push = k < n && c[k].dist < 0.0f &&
                               hunt_crossley(c[k], curvature, friction, stiffness, dissipation, transition_velocity,
-                                            X_GB[b1], V_GB[b1], X_GB[b2], V_GB[b2], force);
+                                            X_GB[b1], V_GB[b1], X_GB[b2], V_GB[b2], force, moving >= 0 ? &C : nullptr);
+            vec3 r;  // the contact point from the moving body's origin
             if (push) {
                 F1 = force_at_location(X_GB[b1], c[k].pos, wp::neg(force));
                 F2 = force_at_location(X_GB[b2], c[k].pos, force);
+                if (moving >= 0) r = wp::sub(c[k].pos, wp::transform_get_translation(X_GB[moving]));
             }
             for (unsigned mask = __ballot_sync(0xffffffffu, push); mask; mask &= mask - 1) {
                 const int src = __ffs(mask) - 1;
@@ -254,6 +301,38 @@ __device__ inline void forces_world(const FrcArgs& a, int w, int lane, FrcShared
                 const spatial_vector src_F2(shfl(wp::spatial_top(F2), src), wp::neg(wp::spatial_bottom(src_F1)));
                 if (b == src_b1) contact = wp::add(contact, src_F1);
                 if (b == src_b2) contact = wp::add(contact, src_F2);
+                if constexpr (fmodel::IMPLICIT_FRICTION_DAMPING) {
+                    const int src_moving = __shfl_sync(0xffffffffu, moving, src);
+                    if (src_moving >= 0) {  // (uniform)
+                        const vec3 src_r = shfl(r, src);
+                        const mat33 src_C = shfl(C, src);
+                        if (b == src_moving) add_point_damper(damping, src_r, src_C);
+                    }
+                }
+            }
+        }
+    }
+    // Then the stateful contacts, a lane each, 32 at a time: their state derivatives, and their forces broadcast to
+    // their bodies' lanes and added in contact order (stateful_contacts._process_contacts)
+    if constexpr (fmodel::NSTL > 0) {
+        for (int base = 0; base < fmodel::NSTL; base += 32) {
+            const int k = base + lane, body = k < fmodel::NSTL ? fmodel::STL_BODY[k] : -1;
+            spatial_vector F;
+            if (body >= 0) {
+                const StatefulContact c = a.stl_contact[k];
+                const int i = w * fmodel::NSTL + k;
+                vec3 state_dot;
+                const vec3 f = stateful_contact(c, a.site_offset[fmodel::STL_SITE[k]], X_GB[body], V_GB[body],
+                                                a.stl_contact_state[i], state_dot);
+                a.stl_contact_state_dot[i] = state_dot;
+                F = spatial_vector(wp::cross(wp::quat_rotate(wp::transform_get_rotation(X_GB[body]), c.station_B), f),
+                                   f);  // math.apply_force_to_body_point
+            }
+            for (unsigned mask = __ballot_sync(0xffffffffu, body >= 0); mask; mask &= mask - 1) {
+                const int src = __ffs(mask) - 1;
+                const int src_body = __shfl_sync(0xffffffffu, body, src);
+                const spatial_vector src_F = shfl(F, src);
+                if (b == src_body) contact = wp::add(contact, src_F);
             }
         }
     }
@@ -272,6 +351,7 @@ __device__ inline void forces_world(const FrcArgs& a, int w, int lane, FrcShared
             a.body_F_gravity[i] = grav;
         }
         a.body_F_contact[i] = contact;
+        if constexpr (fmodel::IMPLICIT_FRICTION_DAMPING) a.body_C_contact[i] = damping_matrix(damping);
         a.body_F[i] = wp::add(wp::add(wp::add(grav, contact), a.body_F_muscle[i]), a.body_F_applied[i]);
     }
 }
