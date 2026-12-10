@@ -6,6 +6,7 @@ from bolt.types import Model
 from ..contact import collision_driver
 from ..contact import hunt_crossley
 from ..contact import stateful_contacts
+from ..cuda import pipeline as fused
 from ..dynamics import acceleration
 from ..dynamics import actuators
 from ..dynamics import constraints
@@ -171,6 +172,9 @@ def realize_forces(m: Model, d: Data):
 @event_scope
 def fwd(m: Model, d: Data, implicit_step_scale: float = 1.0, project: bool = False):
     """ Forward dynamics. No integration. project puts the state back on the constraints first (after a step) """
+    if m.opt.fused:  # no implicit damping or couplers: implicit_step_scale and project change nothing
+        fused.get(m, d).fwd(m, d)
+        return
     reset_forces(m, d)
     realize_position(m, d, run_reset=False, project=project)
     realize_velocity(m, d)

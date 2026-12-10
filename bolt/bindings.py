@@ -44,6 +44,7 @@ __all__ = [
     "geom_transforms",
     "geom_bodyid",
     "set_implicit_damping",
+    "set_fused",
     "set_implicit_friction_damping",
     "set_activation_type",
     "set_contraction_type",
@@ -123,7 +124,9 @@ def load_model(
         requires_visuals: bool,
         muscle_fn_path: Optional[str] = None,
         render_kinematic_tree: bool = False,
+        fused: bool = False,
 ) -> ModelLoadResult:
+    """ fused: run fwd and step with the model's generated CUDA kernels (see set_fused) """
     load_result = model_loader.load_model(
         model_path=model_path,
         n_worlds=n_worlds,
@@ -134,6 +137,8 @@ def load_model(
     )
     m, d = load_result.model, load_result.data
     reinitialize_model(m, d)
+    if fused:
+        set_fused(m, d, True)
     return load_result
 
 
@@ -324,6 +329,17 @@ def set_implicit_damping(m: Model, enabled: bool):
 
 def set_implicit_friction_damping(m: Model, enabled: bool):
     m.opt.implicit_friction_damping = enabled
+
+
+def set_fused(m: Model, d: Data, enabled: bool):
+    """
+    Runs fwd and step with the model's generated warp-per-world CUDA kernels (CUDA, EULER_ADAPTIVE). Raises a ValueError
+    listing what the fused kernels don't support in the model; builds them (or loads them from the cache) otherwise
+    """
+    if enabled:
+        from bolt._src.cuda import pipeline
+        pipeline.get(m, d)
+    m.opt.fused = enabled
 
 
 def set_activation_type(m: Model, activation_type: ActivationType):

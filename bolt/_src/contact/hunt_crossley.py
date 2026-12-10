@@ -153,7 +153,8 @@ def _process_contacts_hc(
 
 
 @event_scope
-def contact_forces_hc(m: Model, d: Data):
+def contact_forces_hc(m: Model, d: Data, body_F_contact_out: wp.array = None):
+    """ body_F_contact_out: where the body forces go (default d.body_F_contact) """
     launch(
         _process_contacts_hc,
         dim=(d.naconmax),
@@ -164,7 +165,8 @@ def contact_forces_hc(m: Model, d: Data):
             d.contact.geom, d.contact.pos, d.contact.frame, d.contact.friction, m.opt.implicit_friction_damping,
         ],
         outputs=[
-            d.body_F_contact, d.body_C_contact, d.grf, d.geom_cforce, d.body_self_cforce, d.geom_self_cforce
+            d.body_F_contact if body_F_contact_out is None else body_F_contact_out, d.body_C_contact, d.grf,
+            d.geom_cforce, d.body_self_cforce, d.geom_self_cforce
         ],
     )
     return

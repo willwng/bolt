@@ -1,0 +1,236 @@
+""" The fused step pipeline of a model """
+
+from __future__ import annotations
+
+import hashlib
+
+import warp as wp
+
+from bolt.types import IntegratorType
+
+from ..contact import collision_driver
+from ..contact import hunt_crossley
+from ..dynamics import acceleration
+from ..dynamics import actuators
+from ..kinematics import position
+from ..kinematics import velocity
+from . import args
+from . import build
+from . import cached
+from . import driver
+from . import force_spec
+from . import muscle_spec
+from . import skeleton_spec
+from .driver import ARG_FLOAT
+from .driver import ARG_INT
+from .driver import ARG_PTR
+from .driver import ARG_STRUCT
+
+# The integrator kernels: one warp per world, 4 per block (step_done: a thread per world)
+_INT_BLOCK = 128
+
+# bolt::forces_kernel's flags (include/force_kernel.cuh)
+FRC_EXPLICIT_GRAVITY, FRC_LINEAR_STOP = 1, 2
+
+_ENTRY_POINTS = """
+#define BOLT_STAGE(ns) extern "C" __global__ void __launch_bounds__(32 * ns::WPB)
+BOLT_STAGE(model) bolt_kin(const __grid_constant__ bolt::KinArgs a, int n) { bolt::kin_kernel<true>(a, n); }
+BOLT_STAGE(model) bolt_kin_dyn(const __grid_constant__ bolt::KinArgs a, int n) { bolt::kin_kernel<false>(a, n); }
+BOLT_STAGE(model) bolt_dyn(const __grid_constant__ bolt::DynArgs a, int n) { bolt::dyn_kernel<false>(a, n); }
+BOLT_STAGE(model) bolt_dyn_obs(const __grid_constant__ bolt::DynArgs a, int n) { bolt::dyn_kernel<true>(a, n); }
+BOLT_STAGE(mmodel) bolt_muscles(const __grid_constant__ bolt::MusArgs a, int n) {
+    bolt::muscles_kernel<true, true>(a, n);
+}
+BOLT_STAGE(mmodel) bolt_muscles_dyn(const __grid_constant__ bolt::MusArgs a, int n) {
+    bolt::muscles_kernel<true, false>(a, n);
+}
+BOLT_STAGE(mmodel) bolt_muscles_obs(const __grid_constant__ bolt::MusArgs a, int n) {
+    bolt::muscles_kernel<false, true>(a, n);
+}
+BOLT_STAGE(fmodel) bolt_forces(const __grid_constant__ bolt::FrcArgs a, int n, float gx, float gy, float gz,
+                               int flags) {
+    bolt::forces_kernel(a, n, wp::vec3(gx, gy, gz), flags);
+}
+extern "C" __global__ void __launch_bounds__(128) bolt_attempt_pre(const __grid_constant__ bolt::IntArgs a,
+                                                                   bolt::AttemptScratch* s, int n) {
+    const int w = blockIdx.x * 4 + threadIdx.x / 32;
+    if (w < n) bolt::attempt_pre(a, w, threadIdx.x % 32, s[w]);
+}
+extern "C" __global__ void __launch_bounds__(128) bolt_attempt_post(const __grid_constant__ bolt::IntArgs a,
+                                                                    const __grid_constant__ bolt::IntOptions o,
+                                                                    bolt::AttemptScratch* s, int* nintegrating,
+                                                                    int n) {
+    const int w = blockIdx.x * 4 + threadIdx.x / 32;
+    if (w < n) bolt::attempt_post(a, o, w, threadIdx.x % 32, s[w], nintegrating);
+}
+extern "C" __global__ void bolt_step_done(const __grid_constant__ bolt::IntArgs a, bolt::AttemptScratch* s, int n) {
+    const int w = blockIdx.x * blockDim.x + threadIdx.x;
+    if (w < n) bolt::step_done(a, w, s[w]);
+}
+extern "C" __global__ void bolt_attempt_scratch_size(int* out) { out[0] = sizeof(bolt::AttemptScratch); }
+"""
+
+
+def stage_problems(m, d) -> list[str]:
+    """ What keeps the stage kernels from being generated for the model (empty: they can be) """
+    out = skeleton_spec.check_supported(m, d) + muscle_spec.check_supported(m, d) + force_spec.check_supported(m, d)
+    return sorted(set(out))
+
+
+def check_supported(m, d) -> list[str]:
+    """ The features of the model m.opt.fused doesn't support (empty: supported) """
+    out = stage_problems(m, d)
+    if m.opt.integrator != IntegratorType.EULER_ADAPTIVE:
+        out.append(f"integrator {IntegratorType(m.opt.integrator).name} (only EULER_ADAPTIVE)")
+    if m.ncoupler:
+        out.append("coordinate couplers")
+    if m.opt.implicit_damping or m.opt.implicit_friction_damping:
+        out.append("implicit damping")
+    return sorted(set(out))
+
+
+class FusedPipeline:
+    """ The compiled stage and integrator kernels of one model on one device """
+
+    def __init__(self, m, d):
+        problems = stage_problems(m, d)
+        if problems:
+            raise ValueError("the fused kernels can't be generated for this model: " + "; ".join(problems))
+        self.skeleton = skeleton_spec.spec_from_model(m, d)
+        self.muscle = muscle_spec.spec_from_model(m, d)
+        self.force = force_spec.spec_from_model(m, d)
+        source = "\n".join([skeleton_spec.generate_source(self.skeleton), muscle_spec.generate_source(self.muscle),
+                            force_spec.generate_source(self.force), "#include \"integrator.cuh\"", _ENTRY_POINTS])
+        key = hashlib.sha256(source.encode()).hexdigest()[:16]
+        self.device = d.qpos.device
+        module = driver.Module(build.compile_cubin(source, self.device, f"pipeline_{key}"), self.device)
+        stage = (ARG_STRUCT, ARG_INT)
+        self._kin = {True: module.kernel("bolt_kin", stage), False: module.kernel("bolt_kin_dyn", stage)}
+        self._dyn = {False: module.kernel("bolt_dyn", stage), True: module.kernel("bolt_dyn_obs", stage)}
+        self._muscles = {(True, True): module.kernel("bolt_muscles", stage),
+                         (True, False): module.kernel("bolt_muscles_dyn", stage),
+                         (False, True): module.kernel("bolt_muscles_obs", stage)}
+        self._forces = module.kernel("bolt_forces", (ARG_STRUCT, ARG_INT) + (ARG_FLOAT,) * 3 + (ARG_INT,))
+        self._pre = module.kernel("bolt_attempt_pre", (ARG_STRUCT, ARG_PTR, ARG_INT))
+        self._post = module.kernel("bolt_attempt_post", (ARG_STRUCT, ARG_STRUCT, ARG_PTR, ARG_PTR, ARG_INT))
+        self._step_done = module.kernel("bolt_step_done", (ARG_STRUCT, ARG_PTR, ARG_INT))
+        self.module = module
+        # The attempts' per-world scratch (bolt::AttemptScratch), sized by the kernel's own sizeof
+        size = wp.zeros(1, dtype=wp.int32, device=self.device)
+        module.kernel("bolt_attempt_scratch_size", (ARG_PTR,)).launch(1, 1, [size])
+        self._attempt_scratch = wp.zeros(d.nworld * int(size.numpy()[0]), dtype=wp.uint8, device=self.device)
+        # observe()'s Warp contact kernel adds its body forces here: the force kernel's are the ones the dynamics used
+        self._contact_scratch = wp.zeros_like(d.body_F_contact)
+
+    # --- stages ---
+
+    @staticmethod
+    def _launch(kernel, worlds_per_block: int, d, *extra):
+        kernel.launch((d.nworld + worlds_per_block - 1) // worlds_per_block, 32 * worlds_per_block, list(extra))
+
+    def kinematics(self, m, d, observations: bool = True):
+        """
+        realize_position's and realize_velocity's skeleton kernels (not the sites, geoms or collision).
+        observations=False: only the outputs the later stages read (see bolt::kin_kernel)
+        """
+        self._launch(self._kin[observations], self.skeleton.worlds_per_block, d, args.pack(args.KIN, m, d), d.nworld)
+
+    def muscles(self, m, d, dynamics: bool = True, observations: bool = True):
+        """
+        dynamics: the outputs the dynamics read, and the function-path muscles' generalized forces (qfrc_muscle).
+        observations: the outputs only the user API and post-processing read (moment arms, infos, force parts)
+        """
+        self._launch(self._muscles[(dynamics, observations)], self.muscle.worlds_per_block, d,
+                     args.pack(args.MUS, m, d), d.nworld)
+
+    def forces(self, m, d):
+        """ realize_forces after the muscles, with the collision pipeline's contacts """
+        g = m.opt.gravity
+        flags = (FRC_EXPLICIT_GRAVITY if m.opt.explicit_gravity else 0) | \
+                (FRC_LINEAR_STOP if m.opt.use_linear_stop else 0)
+        self._launch(self._forces, self.force.worlds_per_block, d, args.pack(args.FRC, m, d), d.nworld,
+                     float(g[0]), float(g[1]), float(g[2]), flags)
+
+    def dynamics(self, m, d, observe: bool = True):
+        """
+        realize_articulated_body_inertia then compute_accelerations (calc_udot). observe=False: qacc only, not the
+        intermediates the integrator doesn't read (mob_G, mob_DI, body_articulated_centrifugal_force, body_A_GB)
+        """
+        acceleration.world_acceleration(m, d)
+        self._launch(self._dyn[observe], self.skeleton.worlds_per_block, d, args.pack(args.DYN, m, d), d.nworld)
+
+    # --- the pipeline ---
+
+    def fwd(self, m, d, observe: bool = True):
+        """ forward.fwd. observe=False (the substeps): only what the dynamics read; see observe() """
+        actuators.activation_dynamics(m, d)
+        self._fwd_stages(m, d, observe)
+        if observe:
+            self._observe_world(m, d)
+
+    def _fwd_stages(self, m, d, observe: bool = False):
+        """
+        fwd's stage kernels, without the actuators' activation dynamics (the attempt kernels do them). observe=False
+        (the substeps): each stage writes only what the later stages and the integrator read
+        """
+        self.kinematics(m, d, observations=observe)
+        self.muscles(m, d, dynamics=True, observations=observe)
+        self.forces(m, d)
+        self.dynamics(m, d, observe)
+
+    def observe(self, m, d):
+        """ Writes what fwd(observe=False) skipped, for the current (realized) state """
+        self.kinematics(m, d)
+        self.muscles(m, d, dynamics=False, observations=True)
+        self.dynamics(m, d)
+        self._observe_world(m, d)
+
+    def _observe_world(self, m, d):
+        """ The sites and geoms, the contact list and the contact force observations """
+        position.attachment_kinematics(m, d)
+        velocity.attachment_kinematics_vel(m, d)
+        collision_driver.collision(m, d)
+        d.grf.zero_()
+        d.geom_cforce.zero_()
+        d.geom_self_cforce.zero_()
+        d.body_self_cforce.zero_()
+        hunt_crossley.contact_forces_hc(m, d, body_F_contact_out=self._contact_scratch)
+
+    def step(self, m, d):
+        """ step.step: adaptive Euler from d.time to d.next_time, then the observations of the final state """
+        self.fwd(m, d, observe=False)  # the inputs (excitations, applied forces) may have changed since the last step
+        d.integration_done.zero_()
+        d.steps_attempted.zero_()
+        d.nintegrating.fill_(d.nworld)
+        wp.capture_while(d.nintegrating, while_body=self._attempt, m=m, d=d)
+        self._step_done.launch((d.nworld + _INT_BLOCK - 1) // _INT_BLOCK, _INT_BLOCK,
+                               [args.pack(args.INT, m, d), self._attempt_scratch, d.nworld])
+        d.integration_done.zero_()
+        self.observe(m, d)
+
+    def _attempt(self, m, d):
+        """ euler_adaptive.attempt_adaptive_step: one attempt of every world still integrating """
+        int_args, n = args.pack(args.INT, m, d), d.nworld
+        int_grid = (n + _INT_BLOCK // 32 - 1) // (_INT_BLOCK // 32)
+        self._pre.launch(int_grid, _INT_BLOCK, [int_args, self._attempt_scratch, n])
+        self._fwd_stages(m, d)  # the mid-point
+        self._post.launch(int_grid, _INT_BLOCK,
+                          [int_args, args.IntOptions.from_model(m), self._attempt_scratch, d.nintegrating, n])
+        self._fwd_stages(m, d)  # the derivatives for the next attempt (or step)
+
+
+def build_stages(m, d) -> FusedPipeline:
+    """ The fused kernels of (m, d), built on first use, for any model stage_problems accepts (tests, profiling) """
+    return cached(m, d, "pipeline", (), lambda: FusedPipeline(m, d))
+
+
+def get(m, d) -> FusedPipeline:
+    """ The fused pipeline of (m, d), built on first use; raises if m.opt.fused doesn't support the model """
+    def checked() -> FusedPipeline:
+        problems = check_supported(m, d)
+        if problems:
+            raise ValueError("m.opt.fused doesn't support this model: " + "; ".join(problems))
+        return build_stages(m, d)
+
+    o = m.opt
+    return cached(m, d, "checked", (o.integrator, o.implicit_damping, o.implicit_friction_damping), checked)

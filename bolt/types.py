@@ -342,6 +342,9 @@ class Option:
       integrator: integrator type (IntegratorType)
 
       use_linear_stop: (debugging) use LinearStop instead of CoordinateLimitForce
+      fused: (CUDA, EULER_ADAPTIVE) run fwd and step with the model's generated warp-per-world CUDA kernels
+        (bolt/_src/cuda) instead of the per-stage Warp kernels. Set it with load_model(fused=True), which checks the
+        model is supported (bolt/_src/cuda/pipeline.py: check_supported) and builds the kernels
 
       wrap_smoothness_tol: (wrapping) max misalignment (rad) between straight and curved path segments. A path
         that folds back on itself (a straight segment running backward along a curved one) is therefore never smooth
@@ -376,6 +379,7 @@ class Option:
     integrator: IntegratorType
 
     use_linear_stop: bool
+    fused: bool
 
     # Muscle wrapping (Scholz2015GeometryPath) options
     wrap_smoothness_tol: float

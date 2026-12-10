@@ -11,6 +11,7 @@ arg_parser.add_argument("--muscle-functions", type=str)
 arg_parser.add_argument("--nworld", type=int, default=1)
 arg_parser.add_argument("--nstep", type=int, default=1000)
 arg_parser.add_argument("--accuracy", type=float, default=0.1)
+arg_parser.add_argument("--fused", action="store_true")
 arg_parser.add_argument("--recompile", action="store_true")
 arg_parser.add_argument("--debug", action="store_true")
 arg_parser.add_argument("--benchmark", action="store_true")
@@ -35,6 +36,7 @@ def main():
         requires_visuals=True,
         muscle_fn_path=args.muscle_functions,  # may be None
         render_kinematic_tree=args.tree,
+        fused=args.fused,
     )
     m, d = load_result.model, load_result.data
     m.opt.use_inf_norm = False
