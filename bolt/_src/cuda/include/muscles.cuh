@@ -121,7 +121,7 @@ __device__ inline float gaussian_like(float x, float b1, float b2, float width2)
     return b1 * expf(-0.5f * powf(x - b2, 2.0f) / width2);
 }
 
-// b33_2: powf(B33, 2.0f) (MuscleConsts), the third curve's width: B43 is 0, and b3 + 0 * x is b3 for a finite x (with
+// b33_2: powf(B33, 2.0f) (MuscleParams), the third curve's width: B43 is 0, and b3 + 0 * x is b3 for a finite x (with
 // an infinite one, the first two curves are NaN as they were)
 __device__ inline float active_force_length(float norm_fiber_length, float width_scale, float b33_2) {
     static_assert(B43 == 0.0f, "the third curve's width is constant");
@@ -148,7 +148,7 @@ __device__ inline float passive_force_offset(float min_norm_fiber_length, float 
     return expf(KPE * (min_norm_fiber_length - 1.0f) / e0);
 }
 
-// offset, denom: passive_force_offset, and expf(KPE) - offset (MuscleConsts)
+// offset, denom: passive_force_offset, and expf(KPE) - offset (MuscleParams)
 __device__ inline float passive_force(float norm_fiber_length, float e0, float offset, float denom) {
     return (expf(KPE * (norm_fiber_length - 1.0f) / e0) - offset) / denom;
 }
@@ -163,24 +163,71 @@ __device__ inline float tendon_force(float norm_tendon_length) {  // clamped
 }
 }  // namespace dgf
 
-// A muscle's terms of the curves and the pennation that depend only on its MuscleMetadata, computed once per pipeline
-// (muscle_consts) by the very expressions the contraction used to evaluate per call, so the results are the same
-struct alignas(16) MuscleConsts {
+// A muscle's parameters as the contraction reads them: the MuscleMetadata fields it uses, then the terms of the curves
+// and the pennation that depend only on them, computed once per pipeline (muscle_params) by the very expressions the
+// contraction used to evaluate per call, so the results are the same. MUSCLE_ROWS float4 rows, which the kernel loads
+// from a table of rows by muscle, so that a warp's loads of a row are contiguous
+struct alignas(16) MuscleParams {
+    float max_isometric_force;
+    float optimal_fiber_length;
+    float tendon_slack_length;
+    float optimal_pennation_angle;
+    float fiber_damping;
+    float v_max;
+    float min_norm_fiber_length;
+    float max_norm_fiber_length;
+    float active_force_width_scale;
+    float strain_at_one_norm_force;
+    float activation_time_const;
+    float deactivation_time_const;
+    float activation_dynamics_smoothing;
+    float ignore_tendon_compliance;  // 1 or 0
     float height;  // optimal_fiber_length * sinf(optimal_pennation_angle): the pennated fiber's constant height
     float passive_offset;  // dgf::passive_force's offset and denominator
     float passive_denom;
     float b33_2;  // powf(dgf::B33, 2.0f), the third active force-length curve's squared width (the same for all)
+    float unused[2];
 };
+constexpr int MUSCLE_ROWS = sizeof(MuscleParams) / sizeof(float4);
 
-__device__ inline MuscleConsts muscle_consts(const MuscleMetadata& mm) {
-    MuscleConsts c;
-    c.height = mm.optimal_fiber_length * sinf(mm.optimal_pennation_angle);
-    c.passive_offset = dgf::passive_force_offset(mm.min_norm_fiber_length, mm.strain_at_one_norm_force);
-    c.passive_denom = expf(dgf::KPE) - c.passive_offset;
+__device__ inline MuscleParams muscle_params(const MuscleMetadata& mm) {
+    MuscleParams p;
+    p.max_isometric_force = mm.max_isometric_force;
+    p.optimal_fiber_length = mm.optimal_fiber_length;
+    p.tendon_slack_length = mm.tendon_slack_length;
+    p.optimal_pennation_angle = mm.optimal_pennation_angle;
+    p.fiber_damping = mm.fiber_damping;
+    p.v_max = mm.v_max;
+    p.min_norm_fiber_length = mm.min_norm_fiber_length;
+    p.max_norm_fiber_length = mm.max_norm_fiber_length;
+    p.active_force_width_scale = mm.active_force_width_scale;
+    p.strain_at_one_norm_force = mm.strain_at_one_norm_force;
+    p.activation_time_const = mm.activation_time_const;
+    p.deactivation_time_const = mm.deactivation_time_const;
+    p.activation_dynamics_smoothing = mm.activation_dynamics_smoothing;
+    p.ignore_tendon_compliance = mm.ignore_tendon_compliance ? 1.0f : 0.0f;
+    p.height = mm.optimal_fiber_length * sinf(mm.optimal_pennation_angle);
+    p.passive_offset = dgf::passive_force_offset(mm.min_norm_fiber_length, mm.strain_at_one_norm_force);
+    p.passive_denom = expf(dgf::KPE) - p.passive_offset;
     // (b3 + b4 * x of a run-time x, as active_force_length evaluated it: the compiler could fold powf(B33, 2.0f) to
     // another rounding than the device's powf)
-    c.b33_2 = powf(dgf::B33 + dgf::B43 * mm.min_norm_fiber_length, 2.0f);
-    return c;
+    p.b33_2 = powf(dgf::B33 + dgf::B43 * mm.min_norm_fiber_length, 2.0f);
+    p.unused[0] = p.unused[1] = 0.0f;
+    return p;
+}
+
+// Muscle m's MuscleParams from the table of rows (row r of muscle m at r * nm + m), and back
+__device__ inline MuscleParams load_muscle_params(const float4* __restrict__ table, int nm, int m) {
+    MuscleParams p;
+    float4* rows = reinterpret_cast<float4*>(&p);
+#pragma unroll
+    for (int r = 0; r < MUSCLE_ROWS; ++r) rows[r] = table[r * nm + m];
+    return p;
+}
+
+__device__ inline void store_muscle_params(float4* table, int nm, int m, const MuscleParams& p) {
+    const float4* rows = reinterpret_cast<const float4*>(&p);
+    for (int r = 0; r < MUSCLE_ROWS; ++r) table[r * nm + m] = rows[r];
 }
 
 // --- force_curves.calc_damped_norm_fiber_velocity (DGF curves) ---
@@ -223,9 +270,8 @@ struct ContractionOut {
     MuscleDynamicsInfo di;
 };
 
-__device__ inline ContractionOut contraction(const MuscleMetadata& mm, const MuscleConsts& mc, float path_length,
-                                             float path_velocity, float activation, float m_state,
-                                             uint32_t* rng_state) {
+__device__ inline ContractionOut contraction(const MuscleParams& mm, float path_length, float path_velocity,
+                                             float activation, float m_state, uint32_t* rng_state) {
     ContractionOut o;
     float fiber_length, norm_fiber_length;
     if (mm.ignore_tendon_compliance) {  // rigid tendon: pennation.calc_fiber_length, then clamped
@@ -233,7 +279,9 @@ __device__ inline ContractionOut contraction(const MuscleMetadata& mm, const Mus
         float fiber_length_AT = path_length - mm.tendon_slack_length;
         float minimum_AT = minimum_fiber_length * cosf(M_MAX_PENNATION_ANGLE);
         if (fiber_length_AT >= minimum_AT) {
-            fiber_length = sqrtf(mc.height * mc.height + fiber_length_AT * fiber_length_AT);
+            // h * h + fiber_length_AT * fiber_length_AT, with the fused multiply-add the compiler chose when the
+            // height was computed here (with the height loaded, it fuses the other product)
+            fiber_length = sqrtf(__fmaf_rn(fiber_length_AT, fiber_length_AT, __fmul_rn(mm.height, mm.height)));
         } else {
             fiber_length = minimum_fiber_length;
         }
@@ -253,7 +301,7 @@ __device__ inline ContractionOut contraction(const MuscleMetadata& mm, const Mus
     if (pennated) {
         float max_sin = sinf(M_MAX_PENNATION_ANGLE);
         float fl = fmaxf(norm_fiber_length, min_norm_fiber_length) * mm.optimal_fiber_length;
-        float sin_phi = mc.height / fl;
+        float sin_phi = mm.height / fl;
         pennation_angle = sin_phi < max_sin ? asinf(sin_phi) : M_MAX_PENNATION_ANGLE;
         cos_pa = cosf(pennation_angle);
         sin_pa = sinf(pennation_angle);
@@ -262,8 +310,8 @@ __device__ inline ContractionOut contraction(const MuscleMetadata& mm, const Mus
     float tendon_length = path_length - fiber_length_along_tendon;
     float norm_tendon_length = tendon_length / mm.tendon_slack_length;
     float tendon_strain = norm_tendon_length - 1.0f;
-    float fpl = dgf::passive_force(norm_fiber_length, mm.strain_at_one_norm_force, mc.passive_offset, mc.passive_denom);
-    float fal = dgf::active_force_length(norm_fiber_length, mm.active_force_width_scale, mc.b33_2);
+    float fpl = dgf::passive_force(norm_fiber_length, mm.strain_at_one_norm_force, mm.passive_offset, mm.passive_denom);
+    float fal = dgf::active_force_length(norm_fiber_length, mm.active_force_width_scale, mm.b33_2);
     float ftl = dgf::tendon_force(norm_tendon_length);
 
     // velocity

@@ -617,7 +617,7 @@ def test_reinitialize_rebuilds_for_model_changes():
 def test_reinitialize_rebuilds_for_muscle_metadata_changes():
     """
     The muscle kernel computes the terms that depend on the muscle metadata only once, when the pipeline is built
-    (bolt::MuscleConsts): after a change to them, reinitialize_model's pipeline matches Warp's contraction again
+    (bolt::MuscleParams): after a change to them, reinitialize_model's pipeline matches Warp's contraction again
     """
     lr = _load()
     m, d = lr.model, lr.data
