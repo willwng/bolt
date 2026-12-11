@@ -3,10 +3,10 @@ The static description of a model's muscles that the fused muscle kernel is gene
 grouped by the (dimension, order) of their polynomial, with their coordinates and coefficients, the force entries (a
 function path's coordinates) sorted by coordinate, the point paths (PointPathSpec), and the order the contraction runs
 over the muscles in. The polynomials are emitted as CUDA with the terms and operations of
-bolt/tools/generate_polynomial_evaluator.py's Warp functions. Muscle parameters are read from the Model's arrays; the
-polynomial coefficients are baked into the kernel (the Model's when the pipeline is built), and so is the point paths'
-topology (their sites' bodies, the conditional and moving points' coordinates), but not their sites' locations and
-ranges.
+bolt/tools/generate_polynomial_evaluator.py's Warp functions. The muscle parameters are copied from the Model's
+muscle_metadata into the module's memory when the pipeline is built (bolt_muscle_params, pipeline.py); the polynomial
+coefficients are baked into the kernel (the Model's when the pipeline is built), and so is the point paths' topology
+(their sites' bodies, the conditional and moving points' coordinates), but not their sites' locations and ranges.
 """
 
 from __future__ import annotations
