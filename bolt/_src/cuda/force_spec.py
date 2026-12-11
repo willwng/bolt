@@ -16,6 +16,8 @@ import numpy as np
 
 from bolt.types import GeomType
 
+from . import skeleton_spec
+
 SUPPORTED_PAIRS = {(GeomType.PLANE, GeomType.SPHERE), (GeomType.PLANE, GeomType.CAPSULE),
                    (GeomType.SPHERE, GeomType.SPHERE), (GeomType.SPHERE, GeomType.CAPSULE),
                    (GeomType.CAPSULE, GeomType.CAPSULE)}
@@ -124,6 +126,7 @@ def generate_source(spec: ForceSpec) -> str:
         f"NPAIR = {len(s.pair_g1)}, NSTL = {len(s.stl_body)}, NLIMIT = {s.nlimit}, NACT = {s.nact}, "
         f"WPB = {s.worlds_per_block};",
         f"constexpr bool IMPLICIT_FRICTION_DAMPING = {'true' if s.implicit_friction_damping else 'false'};",
+        f"constexpr unsigned MOB_TYPES = {skeleton_spec.mob_types_mask(s.mob_type)}u;",
         _arr("TYPE", s.mob_type), _arr("QADR", s.qadr), _arr("DADR", s.dadr), _arr("NDOF", s.ndof),
         _arr("GEOM_BODY", s.geom_body), _arr("GEOM_TYPE", s.geom_type),
         _arr("PAIR_G1", s.pair_g1), _arr("PAIR_G2", s.pair_g2), _arr("STL_BODY", s.stl_body),

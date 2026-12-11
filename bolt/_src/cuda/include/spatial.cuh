@@ -23,6 +23,10 @@ enum MobType : int {
     MOB_BEAM = 7, MOB_ELLIPSOID = 8, MOB_BALL = 9, MOB_CUSTOM = 10,
 };
 
+// Whether a model's set of mobilizer types (a bit per MobType: the generated MOB_TYPES) has type t. The code of the
+// types a model doesn't have is compiled out
+__host__ __device__ constexpr bool has_mob(unsigned types, int t) { return (types >> t) & 1u; }
+
 // bolt.types.SpatialInertia: mass, COM offset p and unit inertia G about the body origin, all in ground (52 bytes)
 struct SpatialInertia {
     float m;
@@ -55,6 +59,33 @@ __device__ inline quat quat_from_three_angle_axes(float q0, float q1, float q2, 
     quat qloc1 = wp::quat_from_axis_angle(ax1, q1);
     quat qloc2 = wp::quat_from_axis_angle(ax2, q2);
     return wp::mul(wp::mul(qloc0, qloc1), qloc2);
+}
+
+// math.quat_from_xyz (body-fixed x-y-z)
+__device__ inline quat quat_from_xyz(float q0, float q1, float q2) {
+    return quat_from_three_angle_axes(q0, q1, q2, vec3(1.0f, 0.0f, 0.0f), vec3(0.0f, 1.0f, 0.0f),
+                                      vec3(0.0f, 0.0f, 1.0f));
+}
+
+// math.mul_body_xyz_N: the body-fixed x-y-z angles' rates of the angular velocity w (cosxy, sinxy: of angles 0 and 1)
+__device__ inline vec3 mul_body_xyz_N(const wp::vec2& cosxy, const wp::vec2& sinxy, float oocosy, const vec3& w) {
+    const float s0 = sinxy[0], c0 = cosxy[0], s1 = sinxy[1];
+    const float t = (s0 * w[1] - c0 * w[2]) * oocosy;
+    return vec3(w[0] + t * s1, c0 * w[1] + s0 * w[2], -t);
+}
+
+// math.mul_body_xyz_NT
+__device__ inline vec3 mul_body_xyz_NT(const wp::vec2& cosxy, const wp::vec2& sinxy, float oocosy, const vec3& q) {
+    const float s0 = sinxy[0], c0 = cosxy[0], s1 = sinxy[1];
+    const float t = (q[0] * s1 - q[2]) * oocosy;
+    return vec3(q[0], c0 * q[1] + t * s0, s0 * q[1] - t * c0);
+}
+
+// math.mul_body_xyz_N_inv
+__device__ inline vec3 mul_body_xyz_N_inv(const wp::vec2& cosxy, const wp::vec2& sinxy, const vec3& qdot) {
+    const float s0 = sinxy[0], c0 = cosxy[0], s1 = sinxy[1], c1 = cosxy[1];
+    const float c1q2 = c1 * qdot[2];
+    return vec3(qdot[0] + s1 * qdot[2], c0 * qdot[1] - s0 * c1q2, s0 * qdot[1] + c0 * c1q2);
 }
 
 // math.trans_from_three_shift_axes

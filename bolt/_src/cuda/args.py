@@ -17,7 +17,7 @@ KIN = [
     ("m", "spline_fn_adr"), ("m", "spline_fn_qpos_adr"), ("m", "spline_fn_xy_y2s"), ("m", "spline_fn_xys_adr"),
     ("m", "spline_fn_xys_num"),
     ("m", "cst_txfm_axes"), ("m", "cst_txfm_dof"),
-    ("m", "mob_X_PF"), ("m", "mob_X_MB"), ("m", "body_mass"), ("m", "body_mass_center"),
+    ("m", "mob_X_PF"), ("m", "mob_X_MB"), ("m", "mob_extra_info"), ("m", "body_mass"), ("m", "body_mass_center"),
     ("m", "body_unit_inertia_OB_B"),
     ("d", "cst_fn_output"), ("d", "mob_scratch"), ("d", "mob_X_FM"), ("d", "mob_X_PB"), ("d", "mob_X_GB"),
     ("d", "mob_H_FM"), ("d", "mob_H"), ("d", "mob_phi"), ("d", "body_COM_G"), ("d", "body_Mk_G"),

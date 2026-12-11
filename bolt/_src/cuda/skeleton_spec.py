@@ -16,8 +16,6 @@ import numpy as np
 
 from bolt.types import MobilizerType
 
-SUPPORTED_MOBILIZERS = (MobilizerType.WORLD, MobilizerType.WELD, MobilizerType.FREE, MobilizerType.PIN,
-                        MobilizerType.SLIDER, MobilizerType.BALL, MobilizerType.CUSTOM)
 MAX_BODIES = 32  # one lane per body
 SUPPORTED_DOFNUM = (0, 1, 2, 3, 4, 6)
 WORLDS_PER_BLOCK = 4
@@ -72,9 +70,6 @@ def check_supported(m, d) -> list[str]:
     out = []
     if not d.qpos.device.is_cuda:
         out.append("CPU device")
-    types = {MobilizerType(int(t)) for t in m.mob_type.numpy()}
-    if types - set(SUPPORTED_MOBILIZERS):
-        out.append(f"mobilizers {sorted(t.name for t in types - set(SUPPORTED_MOBILIZERS))}")
     if m.nbody > MAX_BODIES:
         out.append(f"{m.nbody} bodies (at most {MAX_BODIES})")
     bad = sorted(set(m.mob_dofnum.numpy().tolist()) - set(SUPPORTED_DOFNUM))
@@ -141,6 +136,11 @@ def _ints(a, n: int) -> tuple:
     return tuple(int(x) for x in a.numpy()) if n else ()
 
 
+def mob_types_mask(mob_type) -> int:
+    """ The set of mobilizer types, a bit per MobilizerType (the generated MOB_TYPES) """
+    return sum(1 << t for t in set(int(t) for t in mob_type))
+
+
 def _bool(v: bool) -> str:
     return "true" if v else "false"
 
@@ -164,6 +164,7 @@ def generate_source(spec: SkeletonSpec) -> str:
         "namespace model {",
         f"constexpr int NB = {s.nbody}, NQ = {s.nq}, NV = {s.nv}, NLEV = {len(s.lev_off) - 1};",
         f"constexpr int NFN = {s.nfunctions}, NCST = {s.ncst}, NSCR = {s.nscratch}, WPB = {s.worlds_per_block};",
+        f"constexpr unsigned MOB_TYPES = {mob_types_mask(s.mob_type)}u;  // a bit per mobilizer type (bolt::has_mob)",
         f"constexpr int NLINFN = {s.nlinearfn}, NCONSTFN = {s.nconstfn}, NPOLYFN = {s.npolyfn}, "
         f"NSPLINEFN = {s.nsplinefn};",
         f"constexpr bool GROUND_SELF_PARENT = {_bool(s.ground_self_parent)};",

@@ -7,7 +7,7 @@
 // collision_driver.collision before it.
 //
 // Include after the generated model header (namespace fmodel: sizes, geom and pair tables, the stateful contacts'
-// bodies and sites, the per-dof limit and actuator lists).
+// bodies and sites, the per-dof limit and actuator lists, the set of mobilizer types MOB_TYPES).
 #pragma once
 
 #include "contacts.cuh"
@@ -164,7 +164,12 @@ __device__ inline mat66 damping_matrix(const ContactDamping& K) {
 // mobilizers.multiply_by_N_transpose of one mobilizer
 __device__ inline void multiply_by_N_transpose(int type, int ndof, const float* __restrict__ q,
                                                const float* __restrict__ qf, float* uf) {
-    if (type == MOB_FREE || type == MOB_BALL) {
+    if (has_mob(fmodel::MOB_TYPES, MOB_ELLIPSOID) && type == MOB_ELLIPSOID) {
+        const vec3 u = ellipsoid_NT(q, vec3(qf[0], qf[1], qf[2]));
+        uf[0] = u[0];
+        uf[1] = u[1];
+        uf[2] = u[2];
+    } else if (type == MOB_FREE || type == MOB_BALL) {
         float e0 = 0.5f * q[3], e1 = 0.5f * q[0], e2 = 0.5f * q[1], e3 = 0.5f * q[2];
         // N^T (3x4) of calc_unnormalized_quaternion_N, rows: N's columns
         const float n[4][3] = {{e0, e3, -e2}, {-e3, e0, e1}, {e2, -e1, e0}, {-e1, -e2, -e3}};

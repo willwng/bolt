@@ -16,10 +16,12 @@ import warp as wp
 import bolt
 from bolt._src.contact import stateful_contacts
 from bolt._src.cuda import pipeline
+from bolt._src.integrate import euler_adaptive
 from bolt._src.kinematics import custom_joints
 from bolt._src.pipeline import forward
 from bolt._src.pipeline import step as step_mod
-from models import FN_PATH_FILE, FN_PATH_MODEL, STANDING_PELVIS_HEIGHT, coupled_model, model_path, \
+from bolt.types import MobilizerType
+from models import FN_PATH_FILE, FN_PATH_MODEL, STANDING_PELVIS_HEIGHT, coupled_model, joint_types_model, model_path, \
     stateful_contact_model
 
 N_WORLDS = 16
@@ -121,14 +123,20 @@ def _set_state(lr, seed: int):
 
 
 def _load(n_worlds: int = N_WORLDS, explicit_gravity: bool = True, path: str | None = None,
-          implicit: str | None = None):
-    """ FN_PATH_MODEL, or the copy of it at path (stateful_contact_model); implicit: an m.opt option to turn on """
+          implicit: str | None = None, beam: bool = False):
+    """
+    FN_PATH_MODEL, or the copy of it at path (stateful_contact_model, coupled_model, joint_types_model); implicit: an
+    m.opt option to turn on; beam: make the joint types model's gimbal of BEAM_JOINT_COORDINATE a beam (_make_beam)
+    """
     lr = bolt.load_model(model_path=path or model_path(FN_PATH_MODEL), n_worlds=n_worlds,
                          integrator=bolt.IntegratorType.EULER_ADAPTIVE, requires_visuals=False,
-                         muscle_fn_path=FN_PATH_FILE, fused=True)
+                         muscle_fn_path=FN_PATH_FILE, fused=not beam)
     lr.model.opt.explicit_gravity = explicit_gravity
     if implicit:
         setattr(lr.model.opt, implicit, True)
+    if beam:
+        _make_beam(lr)
+        bolt.set_fused(lr.model, lr.data, True)
     return lr
 
 
@@ -136,6 +144,46 @@ def _load(n_worlds: int = N_WORLDS, explicit_gravity: bool = True, path: str | N
 def stateful_contacts_path(tmp_path_factory) -> str:
     """ FN_PATH_MODEL with stateful contacts on the feet, next to its Hunt-Crossley ones """
     return stateful_contact_model(str(tmp_path_factory.mktemp("stateful_contacts")))
+
+
+@pytest.fixture(scope="module")
+def joint_types_path(tmp_path_factory) -> str:
+    """ FN_PATH_MODEL with gimbal, ellipsoid and universal joints (joint_types_model) """
+    return joint_types_model(str(tmp_path_factory.mktemp("joint_types")))
+
+
+# The joint types model's gimbal joint _make_beam turns into a beam, and the beam's length: OpenSim 4.6 has no
+# CantileverFreeBeamJoint, the joint the loader maps to BEAM, so no .osim produces one
+BEAM_JOINT_COORDINATE, BEAM_LENGTH = "shoulder_flexion_r", 0.3
+# The mobilizer types the joint types cases must have
+JOINT_TYPES = {MobilizerType.UNIVERSAL, MobilizerType.GIMBAL, MobilizerType.BEAM, MobilizerType.ELLIPSOID}
+
+
+def _make_beam(lr):
+    """ The mobilizer of BEAM_JOINT_COORDINATE (a gimbal) as a beam, with the loader's extra info """
+    m = lr.model
+    mob_type, extra = m.mob_type.numpy(), m.mob_extra_info.numpy()
+    b = int(np.flatnonzero(m.mob_qposadr.numpy() == lr.qpos_id_lookup[BEAM_JOINT_COORDINATE])[0])
+    assert mob_type[b] == MobilizerType.GIMBAL
+    mob_type[b] = MobilizerType.BEAM
+    extra[b] = (BEAM_LENGTH, 2.0 / 3.0 * BEAM_LENGTH, 4.0 / 15.0 * BEAM_LENGTH)  # joint_helper.get_extra_info
+    m.mob_type.assign(mob_type)
+    m.mob_extra_info.assign(extra)
+    assert {MobilizerType(int(t)) for t in mob_type} >= JOINT_TYPES
+
+
+def _case_args(case: str, request) -> dict:
+    """
+    _load's arguments for a test case: FN_PATH_MODEL, or its copy with stateful contacts, couplers or the other joint
+    types (by the case's prefix)
+    """
+    if case.startswith("stateful-contacts"):
+        return {"path": request.getfixturevalue("stateful_contacts_path")}
+    if case.startswith("couplers"):
+        return {"path": request.getfixturevalue("couplers_path")}
+    if case.startswith("joint-types"):
+        return {"path": request.getfixturevalue("joint_types_path"), "beam": True}
+    return {}
 
 
 def _check_stateful_contacts_push(m, d):
@@ -215,8 +263,9 @@ def _realized(lr, outputs: list[str], implicit_step_scale: float = 1.0, project:
 
 # --- stages ---
 
-def test_kinematics():
-    lr = _load()
+@pytest.mark.parametrize("case", ["model", "joint-types"])
+def test_kinematics(case, request):
+    lr = _load(**_case_args(case, request))
     m, d = lr.model, lr.data
     ref, _ = _realized(lr, KINEMATICS)
     pipeline.get(m, d).kinematics(m, d)
@@ -289,9 +338,10 @@ def test_forces_stateful_contacts(stateful_contacts_path):
     _check(d, ref, STATEFUL_FORCES)
 
 
+@pytest.mark.parametrize("case", ["model", "joint-types"])
 @pytest.mark.parametrize("explicit_gravity", [True, False], ids=["gravity-force", "gravity-acceleration"])
-def test_dynamics(explicit_gravity):
-    lr = _load(explicit_gravity=explicit_gravity)
+def test_dynamics(explicit_gravity, case, request):
+    lr = _load(explicit_gravity=explicit_gravity, **_case_args(case, request))
     m, d = lr.model, lr.data
     ref, _ = _realized(lr, DYNAMICS)
     pipeline.get(m, d).dynamics(m, d)
@@ -384,19 +434,11 @@ def test_stages_skip_done_worlds():
 
 # --- the pipeline ---
 
-def _case_path(case: str, request) -> str | None:
-    """ The model of a test case: FN_PATH_MODEL, or its copy with stateful contacts or couplers """
-    for prefix, fixture in (("stateful-contacts", "stateful_contacts_path"), ("couplers", "couplers_path")):
-        if case.startswith(prefix):
-            return request.getfixturevalue(fixture)
-    return None
-
-
-@pytest.mark.parametrize("case", ["model", "stateful-contacts", "couplers", "couplers-projected"])
+@pytest.mark.parametrize("case", ["model", "stateful-contacts", "couplers", "couplers-projected", "joint-types"])
 def test_fwd_matches_warp(case, request):
     """ couplers-projected: from a state off the couplers, fwd(project=True) """
     stateful, project = case == "stateful-contacts", case == "couplers-projected"
-    lr = _load(path=_case_path(case, request))
+    lr = _load(**_case_args(case, request))
     m, d = lr.model, lr.data
     fields = KINEMATICS + MUSCLE_DYNAMICS + MUSCLE_OBSERVATIONS + (STATEFUL_FORCES if stateful else FORCES) + \
         DYNAMICS + WORLD_OBSERVATIONS
@@ -446,8 +488,8 @@ STEP_STATE = ["time", "qpos", "qvel", "m_state", "m_act", "a_act", "step_size", 
 STEP_WORLDS = 64
 
 
-def _step_model(path: str | None = None, implicit: str | None = None):
-    lr = _load(n_worlds=STEP_WORLDS, path=path, implicit=implicit)
+def _step_model(implicit: str | None = None, **load_args):
+    lr = _load(n_worlds=STEP_WORLDS, implicit=implicit, **load_args)
     m, d = lr.model, lr.data
     rng = np.random.default_rng(3)
     q = d.qpos.numpy()
@@ -472,9 +514,9 @@ def _steps(m, d, fused: bool, n: int = 1, dt: float = 0.01) -> dict:
     return {"attempts": attempts, **{f: getattr(d, f).numpy().copy() for f in fields}}
 
 
-# Each case on its own: the model, the model with stateful contacts, each implicit damping option, and the model with
-# couplers, alone and with implicit damping
-STEP_CASES = ["model", "stateful-contacts"] + IMPLICIT + ["couplers", "couplers-implicit_damping"]
+# Each case on its own: the model, the model with stateful contacts, each implicit damping option, the model with
+# couplers, alone and with implicit damping, and with the other joint types
+STEP_CASES = ["model", "stateful-contacts"] + IMPLICIT + ["couplers", "couplers-implicit_damping", "joint-types"]
 
 
 def _check_on_couplers(m, d, s0: dict):
@@ -498,7 +540,7 @@ def test_step_matches_integrate_adaptive(case, request):
     within 0.05 but for a few contacts. With couplers, the steps keep the state on them
     """
     stateful, implicit = case == "stateful-contacts", case.removeprefix("couplers-")
-    m, d = _step_model(_case_path(case, request), implicit if implicit in IMPLICIT else None)
+    m, d = _step_model(implicit if implicit in IMPLICIT else None, **_case_args(case, request))
     s0 = {f: getattr(d, f).numpy().copy() for f in STEP_STATE + (["stl_contact_state"] if stateful else [])}
     if stateful:
         _check_stateful_contacts_push(m, d)
@@ -519,6 +561,54 @@ def test_step_matches_integrate_adaptive(case, request):
         _check_on_couplers(m, d, s0)
 
 
+def _first_attempt(m, d, fused: bool):
+    """ The first attempt of a step of d.step_size (euler_adaptive.attempt_adaptive_step, FusedPipeline._attempt) """
+    m.opt.fused = fused
+    step_mod.increment_next_time(m, d, float(d.step_size.numpy().max()))
+    forward.fwd(m, d)
+    d.integration_done.zero_()
+    d.steps_attempted.zero_()
+    d.nintegrating.fill_(d.nworld)
+    if fused:
+        pipeline.get(m, d)._attempt(m, d)
+    else:
+        euler_adaptive.attempt_adaptive_step(m, d)
+
+
+@pytest.mark.parametrize("joint_type", sorted(t.name for t in JOINT_TYPES))
+def test_step_error_joint_types(joint_type, joint_types_path):
+    """
+    The error norm of a joint type's coordinates (mobilizers.scale_dq, for the ellipsoid N W N^-1): with only its dofs
+    weighted, unequally (with equal weights N W N^-1 = W) and heavily, so the coordinates' error dominates the
+    velocities' (scaled by 1 / |qvel| = 1 instead), and its angles away from 0 (where the ellipsoid's N is the
+    identity), an attempt's error is integrate_adaptive's. The error is the difference of two integrations, so it keeps
+    fewer digits than the states: measured within 1.5e-4
+    """
+    m, d = _step_model(path=joint_types_path, beam=True)
+    mob_type, qadr, dadr, ndof = m.mob_type.numpy(), m.mob_qposadr.numpy(), m.mob_dofadr.numpy(), m.mob_dofnum.numpy()
+    weights = np.zeros(m.nv, dtype=np.float32)
+    qpos, qvel = d.qpos.numpy(), d.qvel.numpy()
+    rng = np.random.default_rng(7)
+    for b in np.flatnonzero(mob_type == MobilizerType[joint_type]):
+        weights[dadr[b]:dadr[b] + ndof[b]] = 1e4 * np.arange(1, ndof[b] + 1)
+        qpos[:, qadr[b]:qadr[b] + ndof[b]] = rng.uniform(-0.6, 0.6, size=(d.nworld, ndof[b]))
+        qvel[:, dadr[b]:dadr[b] + ndof[b]] = rng.choice([-1.0, 1.0], size=(d.nworld, ndof[b]))
+    m.opt.qvel_weights.assign(weights)
+    m.opt.z_weights.zero_()
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    d.step_size.fill_(1e-3)
+    s0 = {f: getattr(d, f).numpy().copy() for f in STEP_STATE}
+    errors = {}
+    for fused in (False, True):
+        _restore(d, s0)
+        _first_attempt(m, d, fused)
+        errors[fused] = d.error.numpy().astype(np.float64)
+    assert errors[False].min() > 0.0
+    err = np.abs(errors[True] / errors[False] - 1.0).max()
+    assert err < 1e-3, f"error norm relative difference {err:.2e}"
+
+
 @pytest.mark.parametrize("implicit", [None] + IMPLICIT)
 def test_step_many_steps(implicit):
     """ Ten steps: finite, on time, and the attempt counts close to integrate_adaptive's """
@@ -534,14 +624,14 @@ def test_step_many_steps(implicit):
     assert abs(counts[True] / counts[False] - 1.0) < 0.05
 
 
-@pytest.mark.parametrize("case", ["model", "stateful-contacts", "couplers"])
+@pytest.mark.parametrize("case", ["model", "stateful-contacts", "couplers", "joint-types"])
 def test_step_leaves_state_realized(case, request):
     """
     The step's derivatives and observations are those of a Warp fwd of its final state (the observations by the
     observation pass, after substeps that skipped them). With couplers, the state is on them: the fwd projects nothing
     """
     stateful = case == "stateful-contacts"
-    m, d = _step_model(_case_path(case, request))
+    m, d = _step_model(**_case_args(case, request))
     _steps(m, d, fused=True)
     fields = MUSCLE_DYNAMICS + MUSCLE_OBSERVATIONS + (STATEFUL_FORCES if stateful else FORCES) + DYNAMICS + \
         WORLD_OBSERVATIONS + ["mob_X_GB", "body_V_GB"]
@@ -561,7 +651,7 @@ def test_step_leaves_state_realized(case, request):
 @pytest.mark.parametrize("case", ["model", "couplers"])
 def test_step_in_graph(case, request):
     """ The fused step captures into a CUDA graph (its capture_while loop included) and replays like eager steps """
-    m, d = _step_model(_case_path(case, request))
+    m, d = _step_model(**_case_args(case, request))
     s0 = {f: getattr(d, f).numpy().copy() for f in STEP_STATE}
     eager = _steps(m, d, fused=True, n=3)
     _restore(d, s0)

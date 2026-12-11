@@ -7,8 +7,8 @@
 // Include after the generated model header, which defines namespace model: the sizes (NB, NQ, NV, NLEV, NFN, NCST,
 // NSCR, WPB), the level offsets LEV_OFF (bodies are numbered level by level), and the per-body tables PARENT, TYPE,
 // QADR, DADR, NDOF, CST, FREE_ON_GROUND, children lists (ABA: the Model's body_children; SUB: by parent id, including
-// the roots under ground), the function counts, and the coordinate couplers' (NCPL, their functions the last NCPL)
-// coordinates' and dofs' addresses CPL_INDEP_Q, CPL_INDEP_D, CPL_DEP_Q, CPL_DEP_D.
+// the roots under ground), the function counts, the set of mobilizer types MOB_TYPES, and the coordinate couplers'
+// (NCPL, their functions the last NCPL) coordinates' and dofs' addresses CPL_INDEP_Q, CPL_INDEP_D, CPL_DEP_Q, CPL_DEP_D.
 #pragma once
 
 #include <type_traits>
@@ -45,6 +45,7 @@ struct KinArgs {
     // Model: bodies
     const transform* mob_X_PF;
     const transform* mob_X_MB;
+    const vec3* mob_extra_info;
     const float* body_mass;
     const vec3* body_mass_center;
     const mat33* body_unit_inertia;
@@ -230,6 +231,7 @@ struct BodyPos {
     vec3 phi;
     SpatialInertia Mk;
     vec3 scratch[6];
+    vec3 extra;  // mob_extra_info (BEAM, ELLIPSOID)
     CustomAxes cst;
 };
 
@@ -264,6 +266,8 @@ __device__ inline void kin_position(const KinArgs& a, int w, int b, KinShared& s
         cid = model::CST[b], pid = model::PARENT[b];
     }
     load_custom_axes(a, cid, bp.cst);
+    if constexpr (has_mob(model::MOB_TYPES, MOB_BEAM) || has_mob(model::MOB_TYPES, MOB_ELLIPSOID))
+        bp.extra = active ? a.mob_extra_info[b] : vec3();
 
     // Mobilizer transform and across-joint Jacobian (lane-local)
     transform X_FM;
@@ -288,10 +292,11 @@ __device__ inline void kin_position(const KinArgs& a, int w, int b, KinShared& s
                 for (int i = 0; i < 6; ++i) scratch_out[i] = bp.scratch[i];
             }
         }
-        X_FM = calc_X_FM(type, a.qpos + w * model::NQ + qadr, bp.cst, bp.scratch);
+        X_FM = calc_X_FM<model::MOB_TYPES>(type, a.qpos + w * model::NQ + qadr, bp.extra, bp.cst, bp.scratch);
+        if (OBS && model::NSCR >= 1 && has_mob(model::MOB_TYPES & ANGLE_MOBS, type)) scratch_out[0] = bp.scratch[0];
         if (OBS) a.mob_X_FM[w * model::NB + b] = X_FM;
         spatial_vector H_FM[6];
-        calc_H_FM(type, ndof, bp.cst, bp.scratch, H_FM);
+        calc_H_FM<model::MOB_TYPES>(type, ndof, bp.extra, bp.cst, bp.scratch, H_FM);
 #pragma unroll
         for (int i = 0; i < 6; ++i)
             if (i < ndof) {
@@ -410,7 +415,7 @@ __device__ inline void kin_velocity(const KinArgs& a, int w, int b, KinShared& s
     if (active) {
         // qdot = N u
         float qd[7];
-        multiply_by_N(type, ndof, a.qpos + w * model::NQ + qadr, qv, qd);
+        multiply_by_N<model::MOB_TYPES>(type, ndof, a.qpos + w * model::NQ + qadr, qv, qd);
         int nq = model::NQPOS[b];
 #pragma unroll
         for (int i = 0; i < 7; ++i)
@@ -458,7 +463,9 @@ __device__ inline void kin_velocity(const KinArgs& a, int w, int b, KinShared& s
 #pragma unroll 1
         for (int i = 0; i < ndof; ++i) {
             const float qv_i = u[i];
-            const spatial_vector HDot_FM_i = custom ? hdot_column(hc, bp.cst, bp.scratch, qv_i, i) : spatial_vector();
+            const spatial_vector HDot_FM_i =
+                custom ? hdot_column(hc, bp.cst, bp.scratch, qv_i, i)
+                       : angles_hdot_column<model::MOB_TYPES>(type, bp.extra, bp.scratch[0], qv[0], qv[1], w_FM, i);
             if (OBS) a.mob_HDot_FM[w * model::NV + dadr + i] = HDot_FM_i;
             const spatial_vector H_FM_i = H_FM[i], H_i = H[i];
             vec3 H_FM_i_0 = wp::spatial_top(H_FM_i), HDot_FM_i_0 = wp::spatial_top(HDot_FM_i);

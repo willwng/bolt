@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELS_DIR = os.path.join(ROOT_DIR, "data", "models")
@@ -95,3 +96,48 @@ def coupled_model(out_dir: str) -> str:
     with open(out_path, "w") as f:
         f.write(text)
     return out_path
+
+
+def _replace_joint(text: str, name: str, new_class: str, extra: str = "") -> str:
+    """
+    Joint name's block as a new_class joint (its coordinates and frames kept, a custom joint's spatial transform
+    dropped), with the elements extra appended
+    """
+    match = re.search(rf'<(\w+Joint) name="{name}">(.*?)</\1>', text, re.S)
+    assert match, name
+    inner = re.sub(r"\s*<SpatialTransform>.*?</SpatialTransform>", "", match.group(2), flags=re.S)
+    return text[:match.start()] + f'<{new_class} name="{name}">{inner}{extra}\n                </{new_class}>' + \
+        text[match.end():]
+
+
+_COORDINATE = """
+                        <Coordinate name="{name}">
+                            <default_value>0</default_value>
+                            <range>{lo} {hi}</range>
+                            <clamped>true</clamped>
+                        </Coordinate>"""
+
+# The joints joint_types_model swaps, and to which OpenSim joint
+JOINT_SWAPS = {"back": "GimbalJoint", "glenohumeral_r": "GimbalJoint", "glenohumeral_l": "EllipsoidJoint",
+               "elbow_r": "UniversalJoint"}
+ELLIPSOID_RADII = (0.04, 0.03, 0.05)
+
+
+def joint_types_model(out_dir: str) -> str:
+    """
+    Writes a copy of FN_PATH_MODEL (so FN_PATH_FILE applies: the paths name coordinates, which the swapped joints keep)
+    with the joints of JOINT_SWAPS swapped, the universal joint given a second coordinate. Returns the path.
+    """
+    with open(model_path(FN_PATH_MODEL)) as f:
+        text = f.read()
+    radii = "\n                    <radii_x_y_z>{} {} {}</radii_x_y_z>".format(*ELLIPSOID_RADII)
+    for name, cls in JOINT_SWAPS.items():
+        text = _replace_joint(text, name, cls, radii if cls == "EllipsoidJoint" else "")
+    twist = _COORDINATE.format(name="elbow_twist_r", lo=-0.5, hi=0.5)
+    text = re.sub(r'(<UniversalJoint name="elbow_r">.*?)(\s*</coordinates>)', lambda mt: mt.group(1) + twist +
+                  mt.group(2), text, count=1, flags=re.S)
+    out_path = os.path.join(out_dir, f"{FN_PATH_MODEL}_joint_types.osim")
+    with open(out_path, "w") as f:
+        f.write(text)
+    return out_path
+

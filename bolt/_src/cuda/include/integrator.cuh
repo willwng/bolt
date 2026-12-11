@@ -277,6 +277,10 @@ __device__ inline LaneState advanced(const LaneModel& lm, const LaneState& x, co
         y.q[1] = n.y;
         y.q[2] = n.z;
         y.q[3] = n.w;
+    } else if (has_mob(model::MOB_TYPES, MOB_ELLIPSOID) && lm.type == MOB_ELLIPSOID) {
+        const vec3 dq = ellipsoid_N(x.q, vec3(y.u[0], y.u[1], y.u[2]));
+#pragma unroll
+        for (int i = 0; i < 3; ++i) y.q[i] = x.q[i] + h * dq[i];
     } else {
 #pragma unroll
         for (int i = 0; i < 6; ++i)
@@ -328,6 +332,10 @@ __device__ inline float state_error(int lane, const LaneModel& lm, const LaneWei
             for (int i = 0; i < 4; ++i) acc(eq, qd[i]);
             if (type == MOB_FREE)
                 for (int i = 0; i < 3; ++i) acc(eq, dq[4 + i] * wt.dof[3 + i]);
+        } else if (has_mob(model::MOB_TYPES, MOB_ELLIPSOID) && type == MOB_ELLIPSOID) {
+            const vec3 u = ellipsoid_N_inv(q, vec3(dq[0], dq[1], dq[2]));
+            const vec3 qd = ellipsoid_N(q, vec3(u[0] * wt.dof[0], u[1] * wt.dof[1], u[2] * wt.dof[2]));
+            for (int i = 0; i < 3; ++i) acc(eq, qd[i]);
         } else {
 #pragma unroll
             for (int i = 0; i < 6; ++i)

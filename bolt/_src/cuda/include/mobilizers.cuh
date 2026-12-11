@@ -1,7 +1,10 @@
 // Mobilizer kinematics of one body, mirroring bolt/_src/kinematics/mobilizers.py (calcX_FM,
 // calc_across_joint_velocity_jacobian, calc_across_joint_velocity_jacobian_dot, multiply_by_N), and the custom-joint
 // functions of bolt/_src/kinematics/custom_joints.py.
-// Supported here: WORLD, WELD, FREE, PIN, SLIDER, BALL and CUSTOM (spec.check_supported rejects the others).
+// Every type but the 5-dof custom joints (spec.check_supported rejects them). The functions take the model's set of
+// types (TYPES, see has_mob): a type it doesn't have isn't compiled in.
+// UNIVERSAL, GIMBAL, BEAM and ELLIPSOID keep a value of their coordinates in scratch slot 0 for the velocity stage
+// (mobilizers.calcX_FM's mob_scratch_out[0]); BEAM and ELLIPSOID read the Model's mob_extra_info (extra).
 // Per-dof loops run to 6 with a guard instead of to ndof, so the per-dof values stay in registers.
 #pragma once
 
@@ -86,8 +89,13 @@ struct CustomAxes {
     int dof[6];
 };
 
+// The mobilizers with angles for coordinates and a Jacobian that moves with them, kept in their scratch slot 0
+constexpr unsigned ANGLE_MOBS = 1u << MOB_UNIVERSAL | 1u << MOB_GIMBAL | 1u << MOB_BEAM | 1u << MOB_ELLIPSOID;
+
 // mobilizers.calcX_FM. scratch: the custom joint's function values (in), or the slot-0 value of the other types (out)
-__device__ inline transform calc_X_FM(int type, const float* __restrict__ q, const CustomAxes& cst, vec3* scratch) {
+template <unsigned TYPES>
+__device__ inline transform calc_X_FM(int type, const float* __restrict__ q, const vec3& extra, const CustomAxes& cst,
+                                      vec3* scratch) {
     switch (type) {
         case MOB_FREE: {
             quat r = wp::normalize(quat(q[0], q[1], q[2], q[3]));
@@ -105,9 +113,41 @@ __device__ inline transform calc_X_FM(int type, const float* __restrict__ q, con
             vec3 p = trans_from_three_shift_axes(f_trans[0], f_trans[1], f_trans[2], cst.ax[3], cst.ax[4], cst.ax[5]);
             return transform(p, r);
         }
-        default:  // WORLD, WELD
-            return transform(vec3(), wp::quat_identity<float>());
+        case MOB_UNIVERSAL:
+            if constexpr (has_mob(TYPES, MOB_UNIVERSAL)) {
+                const vec3 axis1(0.0f, 1.0f, 0.0f);
+                quat r = wp::mul(wp::quat_from_axis_angle(vec3(1.0f, 0.0f, 0.0f), q[0]),
+                                 wp::quat_from_axis_angle(axis1, q[1]));
+                scratch[0] = wp::quat_rotate(r, axis1);  // the second axis in F
+                return transform(vec3(), r);
+            }
+            break;
+        case MOB_GIMBAL:  // body-fixed x-y-z
+            if constexpr (has_mob(TYPES, MOB_GIMBAL)) {
+                scratch[0] = vec3(q[0], q[1], q[2]);
+                return transform(vec3(), quat_from_xyz(q[0], q[1], q[2]));
+            }
+            break;
+        case MOB_BEAM:  // a gimbal with the beam's deflection (extra: length, deflection and displacement coefficients)
+            if constexpr (has_mob(TYPES, MOB_BEAM)) {
+                const float theta_sq = q[0] * q[0] + q[1] * q[1];
+                const vec3 p(q[1] * extra[1], -q[0] * extra[1], extra[0] - extra[2] * theta_sq);
+                scratch[0] = vec3(q[0], q[1], q[2]);
+                return transform(p, quat_from_xyz(q[0], q[1], q[2]));
+            }
+            break;
+        case MOB_ELLIPSOID:  // a gimbal on the ellipsoid of semi-axes extra, the body's z axis its normal n
+            if constexpr (has_mob(TYPES, MOB_ELLIPSOID)) {
+                const quat r = quat_from_xyz(q[0], q[1], q[2]);
+                const vec3 n = wp::quat_rotate(r, vec3(0.0f, 0.0f, 1.0f));
+                scratch[0] = n;
+                return transform(vec3(extra[0] * n[0], extra[1] * n[1], extra[2] * n[2]), r);
+            }
+            break;
+        default:
+            break;
     }
+    return transform(vec3(), wp::quat_identity<float>());  // WORLD, WELD
 }
 
 // The custom joint's W (body-fixed rotation axes, rotated) and the first two rotation quaternions
@@ -120,9 +160,38 @@ __device__ inline mat33 custom_W(const CustomAxes& cst, const vec3& f_rot, vec3&
 }
 
 // mobilizers.calc_across_joint_velocity_jacobian: H_FM[0..ndof)
-__device__ inline void calc_H_FM(int type, int ndof, const CustomAxes& cst, const vec3* scratch,
+template <unsigned TYPES>
+__device__ inline void calc_H_FM(int type, int ndof, const vec3& extra, const CustomAxes& cst, const vec3* scratch,
                                  spatial_vector* H_FM) {
     switch (type) {
+        case MOB_UNIVERSAL:
+            if constexpr (has_mob(TYPES, MOB_UNIVERSAL)) {
+                H_FM[0] = sv(vec3(1.0f, 0.0f, 0.0f), vec3());
+                H_FM[1] = sv(scratch[0], vec3());
+            }
+            break;
+        case MOB_GIMBAL:
+        case MOB_BEAM:
+            if constexpr (has_mob(TYPES, MOB_GIMBAL) || has_mob(TYPES, MOB_BEAM)) {
+                const float c0 = wp::cos(scratch[0][0]), c1 = wp::cos(scratch[0][1]);
+                const float s0 = wp::sin(scratch[0][0]), s1 = wp::sin(scratch[0][1]);
+                H_FM[0] = sv(vec3(1.0f, 0.0f, 0.0f), vec3());
+                H_FM[1] = sv(vec3(0.0f, c0, s0), vec3());
+                H_FM[2] = sv(vec3(s1, -s0 * c1, c0 * c1), vec3());
+                if (has_mob(TYPES, MOB_BEAM) && type == MOB_BEAM) {  // the deflection's
+                    H_FM[0] = sv(wp::spatial_top(H_FM[0]), vec3(0.0f, -extra[1], -2.0f * extra[2] * scratch[0][0]));
+                    H_FM[1] = sv(wp::spatial_top(H_FM[1]), vec3(extra[1], 0.0f, -2.0f * extra[2] * scratch[0][1]));
+                }
+            }
+            break;
+        case MOB_ELLIPSOID:
+            if constexpr (has_mob(TYPES, MOB_ELLIPSOID)) {
+                const vec3 n = scratch[0];
+                H_FM[0] = sv(vec3(1.0f, 0.0f, 0.0f), vec3(0.0f, -n[2] * extra[1], n[1] * extra[2]));
+                H_FM[1] = sv(vec3(0.0f, 1.0f, 0.0f), vec3(n[2] * extra[0], 0.0f, -n[0] * extra[2]));
+                H_FM[2] = sv(vec3(0.0f, 0.0f, 1.0f), vec3(-n[1] * extra[0], n[0] * extra[1], 0.0f));
+            }
+            break;
         case MOB_FREE:
             H_FM[0] = sv(vec3(1.0f, 0.0f, 0.0f), vec3());
             H_FM[1] = sv(vec3(0.0f, 1.0f, 0.0f), vec3());
@@ -203,9 +272,68 @@ __device__ inline spatial_vector hdot_column(const HDotContext& c, const CustomA
     return sv(wp::add(wp::mul(c.W, fq_rot), wp::mul(c.WDot, f_rot)), wp::mul(c.A, fq_trans));
 }
 
+// Column i of the ANGLE_MOBS' HDot_FM. s0: the scratch slot 0, qv0, qv1: the first two dofs' velocities, w_FM: V_FM's
+// angular velocity
+template <unsigned TYPES>
+__device__ inline spatial_vector angles_hdot_column(int type, const vec3& extra, const vec3& s0, float qv0, float qv1,
+                                                    const vec3& w_FM, int i) {
+    switch (type) {
+        case MOB_UNIVERSAL:  // the second axis turns with the first
+            if constexpr (has_mob(TYPES, MOB_UNIVERSAL))
+                if (i == 1) return sv(wp::cross(w_FM, s0), vec3());
+            break;
+        case MOB_GIMBAL:
+        case MOB_BEAM:
+            if constexpr (has_mob(TYPES, MOB_GIMBAL) || has_mob(TYPES, MOB_BEAM)) {
+                const float c0 = wp::cos(s0[0]), c1 = wp::cos(s0[1]);
+                const float sn0 = wp::sin(s0[0]), sn1 = wp::sin(s0[1]);
+                const float dc0 = -sn0 * qv0, dc1 = -sn1 * qv1;  // the derivatives of c0, c1, sn0, sn1
+                const float ds0 = c0 * qv0, ds1 = c1 * qv1;
+                vec3 top, bottom;
+                if (i == 1) top = vec3(0.0f, dc0, ds0);
+                if (i == 2) top = vec3(ds1, -ds0 * c1 - sn0 * dc1, dc0 * c1 + c0 * dc1);
+                if (has_mob(TYPES, MOB_BEAM) && type == MOB_BEAM && i < 2)
+                    bottom = vec3(0.0f, 0.0f, -2.0f * extra[2] * (i == 0 ? qv0 : qv1));
+                return sv(top, bottom);
+            }
+            break;
+        case MOB_ELLIPSOID:  // the normal's rate
+            if constexpr (has_mob(TYPES, MOB_ELLIPSOID)) {
+                const vec3 nd = wp::cross(w_FM, s0);
+                if (i == 0) return sv(vec3(), vec3(0.0f, -nd[2] * extra[1], nd[1] * extra[2]));
+                if (i == 1) return sv(vec3(), vec3(nd[2] * extra[0], 0.0f, -nd[0] * extra[2]));
+                return sv(vec3(), vec3(-nd[1] * extra[0], nd[0] * extra[1], 0.0f));
+            }
+            break;
+        default:
+            break;
+    }
+    return spatial_vector();
+}
+
+// The ELLIPSOID's N (u, the angular velocity in F, to its body-fixed x-y-z angles' rates), N^T and N^-1, at angles q
+// (mobilizers.multiply_by_N, multiply_by_N_transpose, multiply_by_N_inv)
+__device__ inline vec3 ellipsoid_N(const float* q, const vec3& u) {
+    return mul_body_xyz_N(wp::vec2(wp::cos(q[0]), wp::cos(q[1])), wp::vec2(wp::sin(q[0]), wp::sin(q[1])),
+                          1.0f / wp::cos(q[1]), u);
+}
+__device__ inline vec3 ellipsoid_NT(const float* q, const vec3& f) {
+    return mul_body_xyz_NT(wp::vec2(wp::cos(q[0]), wp::cos(q[1])), wp::vec2(wp::sin(q[0]), wp::sin(q[1])),
+                           1.0f / wp::cos(q[1]), f);
+}
+__device__ inline vec3 ellipsoid_N_inv(const float* q, const vec3& qdot) {
+    return mul_body_xyz_N_inv(wp::vec2(wp::cos(q[0]), wp::cos(q[1])), wp::vec2(wp::sin(q[0]), wp::sin(q[1])), qdot);
+}
+
 // mobilizers.multiply_by_N: qdot[0..nq) of the mobilizer from its q and u
+template <unsigned TYPES>
 __device__ inline void multiply_by_N(int type, int ndof, const float* __restrict__ q, const float* qv, float* qdot) {
-    if (type == MOB_FREE || type == MOB_BALL) {
+    if (has_mob(TYPES, MOB_ELLIPSOID) && type == MOB_ELLIPSOID) {
+        const vec3 dq = ellipsoid_N(q, vec3(qv[0], qv[1], qv[2]));
+        qdot[0] = dq[0];
+        qdot[1] = dq[1];
+        qdot[2] = dq[2];
+    } else if (type == MOB_FREE || type == MOB_BALL) {
         wp::vec4 dq = quaternion_N_mul(quat(q[0], q[1], q[2], q[3]), vec3(qv[0], qv[1], qv[2]));
         qdot[0] = dq[0];
         qdot[1] = dq[1];
