@@ -165,6 +165,7 @@ def _next_muscle_state(
         # In:
         scale: float,
         linearly_implicit: bool,
+        gate_scale: float,
         # Data out:
         m_state_out: wp.array2d(dtype=float),
 ):
@@ -193,8 +194,9 @@ def _next_muscle_state(
             muscle_velocity_in[worldid, muscle_id],
         )
         # Only for fibers that are stiff on this step: elsewhere the explicit update is as stable and, right after a
-        # reset (fast-changing sdot of non-stiff fibers), more accurate
-        if -step_size * jt[0] > 0.5:
+        # reset (fast-changing sdot of non-stiff fibers), more accurate. The gate uses h * gate_scale (the substep, or
+        # the attempt's full step so that the full and half steps of an extrapolated attempt pick the same update)
+        if -actual_step_size_in[worldid] * gate_scale * jt[0] > 0.5:
             sdot = (sdot + step_size * jt[1]) / (1.0 - step_size * jt[0])
     norm_fiber_length += step_size * sdot
     norm_fiber_length = wp.clamp(
@@ -310,11 +312,13 @@ def advance(
         time_scale: float,
         symplectic: bool = True,
         linearly_implicit_fibers: bool = False,
+        fiber_gate_full_step: bool = False,
 ):
     """
     Advance state and time given state derivatives. With linearly_implicit_fibers (DGF curves only), compliant fiber
     states use the linearly implicit update of _next_muscle_state; the muscle info in d must come from the fwd that
-    produced d.m_state_dot
+    produced d.m_state_dot. fiber_gate_full_step: decide that update's stiffness gate with the full step h instead of
+    h * scale
     """
     if m.nmuscle:
         # Fiber states first: the linearly implicit update reads the activation at the evaluation point
@@ -323,7 +327,7 @@ def advance(
             dim=(d.nworld, m.nmuscle),
             inputs=[m.muscle_metadata, d.integration_done, d.m_state, d.m_state_dot, d.actual_step_size,
                     d.m_act, d.m_act_dot, d.muscle_velocity, d.muscle_length_info, d.muscle_velocity_info,
-                    scale, linearly_implicit_fibers],
+                    scale, linearly_implicit_fibers, 1.0 if fiber_gate_full_step else scale],
             outputs=[d.m_state],
         )
         launch(

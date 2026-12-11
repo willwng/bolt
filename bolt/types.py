@@ -337,6 +337,10 @@ class Option:
       linearly_implicit_fibers: (adaptive Euler, DGF curves; default on) flag to update stiff compliant fiber states
         (h*|J| > 0.5) linearly implicitly, s += h*(sdot + h*sdot_t)/(1 - h*J), with J = d sdot/ds and sdot_t =
         d sdot/dt at fixed s in closed form; other fibers use the explicit update
+      richardson_extrapolation: (adaptive Euler; default off) flag to propagate 2*y_half - y_full on accepted
+        attempts (local extrapolation: second order at no extra cost; the error estimate is unchanged). Use with
+        implicit_friction_damping: with explicit friction it halves the stable step. Fibers at a kink of sdot (slack
+        tendon, tendon-force clamp) and actuator activations are not extrapolated; the fiber gate uses the full step
       visuals: whether to handle visual geometry
       nbeam_visuals: number of beam visuals (for rendering beams joints)
 
@@ -372,6 +376,7 @@ class Option:
     implicit_damping: bool
     implicit_friction_damping: bool
     linearly_implicit_fibers: bool
+    richardson_extrapolation: bool
     visuals: bool
     nbeam_visuals: int
 
@@ -1232,6 +1237,7 @@ class Data:
     error: array("nworld", float)
     prev_error: array("nworld", float)  # error of the last accepted step (0 if none), for the PI controller
     steps_attempted: array("nworld", int)
+    m_state_kink: array("nworld", "nmuscle", bool)  # fiber at a kink of sdot at y_0 (Richardson extrapolation)
 
     # Stored state for adaptive time-stepper
     integrator_scratch: list[IntegratorStateScratch]

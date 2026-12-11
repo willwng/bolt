@@ -46,6 +46,7 @@ __all__ = [
     "set_implicit_damping",
     "set_implicit_friction_damping",
     "set_linearly_implicit_fibers",
+    "set_richardson_extrapolation",
     "set_activation_type",
     "set_contraction_type",
     "set_use_linear_stop",
@@ -330,6 +331,11 @@ def set_implicit_friction_damping(m: Model, enabled: bool):
 def set_linearly_implicit_fibers(m: Model, enabled: bool):
     """ Linearly implicit compliant-fiber update in adaptive Euler (DGF contraction curves only) """
     m.opt.linearly_implicit_fibers = enabled
+
+
+def set_richardson_extrapolation(m: Model, enabled: bool):
+    """ Local Richardson extrapolation in adaptive Euler (use with implicit friction damping) """
+    m.opt.richardson_extrapolation = enabled
 
 
 def set_activation_type(m: Model, activation_type: ActivationType):
