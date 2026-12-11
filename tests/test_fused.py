@@ -614,7 +614,31 @@ def test_reinitialize_rebuilds_for_model_changes():
     assert np.isfinite(d.qpos.numpy()).all()
 
 
-STEP_STATE = ["time", "qpos", "qvel", "m_state", "m_act", "a_act", "step_size", "prev_error", "step_accepted"]
+def test_reinitialize_rebuilds_for_muscle_metadata_changes():
+    """
+    The muscle kernel computes the terms that depend on the muscle metadata only once, when the pipeline is built
+    (bolt::MuscleConsts): after a change to them, reinitialize_model's pipeline matches Warp's contraction again
+    """
+    lr = _load()
+    m, d = lr.model, lr.data
+    pipeline.get(m, d)
+    meta = m.muscle_metadata.numpy()
+    meta["optimal_pennation_angle"] = np.where(meta["optimal_pennation_angle"] > 1e-8, 0.3, 0.2)
+    meta["strain_at_one_norm_force"] *= 0.8
+    meta["min_norm_fiber_length"] *= 0.9
+    m.muscle_metadata.assign(meta)
+    bolt.reinitialize_model(m, d)
+    _set_state(lr, seed=7)
+    fields = MUSCLE_DYNAMICS + ["muscle_length_info"]
+    m.opt.fused = False
+    forward.fwd(m, d)
+    ref = {f: _flat(getattr(d, f)) for f in fields}
+    m.opt.fused = True
+    pipeline.get(m, d).muscles(m, d)
+    _check(d, ref, fields)
+
+
+STEP_STATE = ["time","qpos", "qvel", "m_state", "m_act", "a_act", "step_size", "prev_error", "step_accepted"]
 STEP_WORLDS = 64
 
 

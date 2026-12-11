@@ -70,6 +70,10 @@ struct MusShared {
     float entry[mmodel::NFNE > 0 ? mmodel::NFNE : 1];
 };
 
+// The muscles' MuscleConsts, which bolt_muscle_consts computes from the Model's muscle_metadata when the pipeline is
+// built (reinitialize_model rebuilds it after the metadata change)
+__device__ MuscleConsts muscle_consts_table[mmodel::NM];
+
 // With OBS: one round's (32 muscles') info structs, copied out as contiguous words: stored field by field from each
 // lane, the array-of-structs rows would scatter every store over 32 records
 struct MusInfoShared {
@@ -159,7 +163,8 @@ __device__ inline void muscles_world(const MusArgs& a, int w, int lane, MusShare
                                                                      mm.deactivation_time_const);
             }
 
-            ContractionOut o = contraction(mm, length, velocity, activation, a.m_state[i], a.rng_state);
+            ContractionOut o = contraction(mm, muscle_consts_table[m], length, velocity, activation, a.m_state[i],
+                                           a.rng_state);
             if constexpr (OBS) {
                 MuscleLengthInfo& li = info.li[lane];  // every field but fiber_state_clamped
                 li.fiber_length = o.li.fiber_length;

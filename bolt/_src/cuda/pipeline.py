@@ -44,6 +44,10 @@ BOLT_STAGE(model) bolt_dyn(const __grid_constant__ bolt::DynArgs a, int n, float
 BOLT_STAGE(model) bolt_dyn_obs(const __grid_constant__ bolt::DynArgs a, int n, float implicit_step_scale) {
     bolt::dyn_kernel<true>(a, n, implicit_step_scale);
 }
+extern "C" __global__ void bolt_muscle_consts(const __grid_constant__ bolt::MusArgs a) {
+    const int m = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m < mmodel::NM) bolt::muscle_consts_table[m] = bolt::muscle_consts(a.muscle_metadata[m]);
+}
 BOLT_STAGE(mmodel) bolt_muscles(const __grid_constant__ bolt::MusArgs a, int n) {
     bolt::muscles_kernel<true, true>(a, n);
 }
@@ -135,6 +139,9 @@ class FusedPipeline:
         self._muscles = {(True, True): module.kernel("bolt_muscles", stage),
                          (True, False): module.kernel("bolt_muscles_dyn", stage),
                          (False, True): module.kernel("bolt_muscles_obs", stage)}
+        # The muscles' terms that depend on their metadata only (bolt::MuscleConsts), in the module's memory
+        module.kernel("bolt_muscle_consts", (ARG_STRUCT,)).launch((m.nmuscle + 127) // 128, 128,
+                                                                    [args.pack(args.MUS, m, d)])
         frc = (ARG_STRUCT, ARG_INT) + (ARG_FLOAT,) * 3 + (ARG_INT,)
         self._forces = {True: module.kernel("bolt_forces", frc), False: module.kernel("bolt_forces_dyn", frc)}
         # The accelerations depend on the step with implicit damping (baked into the dynamics): attempt_pre is split
