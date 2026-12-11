@@ -130,13 +130,17 @@ template <typename F> __device__ __forceinline__ void for_levels_down(int begin,
     }
 }
 
-// Stores n values from shared to global memory, the warp's lanes strided over their words: coalesced, where each lane
-// storing its own value would stride the warp's stores by sizeof(T). After a __syncwarp (src from other lanes)
-template <typename T> __device__ inline void warp_store(T* dst, const T* src, int n, int lane) {
+// Stores N values from shared to global memory, the warp's lanes strided over their words: coalesced, where each lane
+// storing its own value would stride the warp's stores by sizeof(T). Unrolled, so the stores don't wait on each
+// other's loads. After a __syncwarp (src from other lanes)
+template <int N, typename T> __device__ inline void warp_store(T* dst, const T* src, int lane) {
     static_assert(sizeof(T) % 4 == 0, "warp_store copies 4-byte words");
+    constexpr int n = N * int(sizeof(T) / 4);
     const float* from = reinterpret_cast<const float*>(src);
     float* to = reinterpret_cast<float*>(dst);
-    for (int i = lane; i < n * int(sizeof(T) / 4); i += 32) to[i] = from[i];
+#pragma unroll
+    for (int i = 0; i < n; i += 32)
+        if (i + lane < n) to[i + lane] = from[i + lane];
 }
 
 // The per-body outputs of each stage, staged for warp_store
@@ -357,7 +361,7 @@ __device__ inline void kin_position(const KinArgs& a, int w, int lane, KinShared
             if (active && lev == l) s.X_GB[b] = wp::mul(s.X_GB[pid], X_PBs[k]);
         });
     });
-    warp_store(a.mob_X_GB + w * model::NB, s.X_GB, model::NB, lane);
+    warp_store<model::NB>(a.mob_X_GB + w * model::NB, s.X_GB, lane);
 
     vec3 coms[model::NSLOT];  // (OBS)
     for_slots([&](int k) {
@@ -398,10 +402,10 @@ __device__ inline void kin_position(const KinArgs& a, int w, int lane, KinShared
         }
     });
     __syncwarp();
-    warp_store(a.mob_H + w * model::NV, s.H, model::NV, lane);
+    warp_store<model::NV>(a.mob_H + w * model::NV, s.H, lane);
     // (not the ground's: never written)
-    warp_store(a.mob_phi + w * model::NB + 1, s.pos.phi + 1, model::NB - 1, lane);
-    warp_store(a.body_Mk_G + w * model::NB + 1, s.pos.Mk + 1, model::NB - 1, lane);
+    warp_store<model::NB - 1>(a.mob_phi + w * model::NB + 1, s.pos.phi + 1, lane);
+    warp_store<model::NB - 1>(a.body_Mk_G + w * model::NB + 1, s.pos.Mk + 1, lane);
     if constexpr (!OBS) return;
     __syncwarp();
     for_slots([&](int k) {
@@ -502,7 +506,7 @@ __device__ inline void kin_velocity(const KinArgs& a, int w, int lane, KinShared
                 s.V_GB[b] = wp::add(multiply_phi_transpose(bps[k].phi, s.V_GB[pid]), bvs[k].V_PB_G);
         });
     });
-    warp_store(a.body_V_GB + w * model::NB, s.V_GB, model::NB, lane);
+    warp_store<model::NB>(a.body_V_GB + w * model::NB, s.V_GB, lane);
 
     for_slots([&](int k) {
         const auto [b, lev, type, qadr, dadr, ndof, cid, pid, active] = ys[k];
@@ -564,8 +568,8 @@ __device__ inline void kin_velocity(const KinArgs& a, int w, int lane, KinShared
         }
     });
     __syncwarp();
-    warp_store(a.body_gyro_force + w * model::NB + 1, s.vel.gyro + 1, model::NB - 1, lane);
-    warp_store(a.mob_coriolis_acc + w * model::NB + 1, s.vel.coriolis + 1, model::NB - 1, lane);
+    warp_store<model::NB - 1>(a.body_gyro_force + w * model::NB + 1, s.vel.gyro + 1, lane);
+    warp_store<model::NB - 1>(a.mob_coriolis_acc + w * model::NB + 1, s.vel.coriolis + 1, lane);
     if constexpr (!OBS) return;
     __syncwarp();
     if (lane == 0) s.tca[0] = a.body_total_coriolis_acc[w * model::NB];  // never written
