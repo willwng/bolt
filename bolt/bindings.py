@@ -44,6 +44,7 @@ __all__ = [
     "geom_transforms",
     "geom_bodyid",
     "set_implicit_damping",
+    "set_fused",
     "set_implicit_friction_damping",
     "set_activation_type",
     "set_contraction_type",
@@ -123,7 +124,9 @@ def load_model(
         requires_visuals: bool,
         muscle_fn_path: Optional[str] = None,
         render_kinematic_tree: bool = False,
+        fused: bool = False,
 ) -> ModelLoadResult:
+    """ fused: run fwd and step with the model's generated CUDA kernels (see set_fused) """
     load_result = model_loader.load_model(
         model_path=model_path,
         n_worlds=n_worlds,
@@ -134,6 +137,8 @@ def load_model(
     )
     m, d = load_result.model, load_result.data
     reinitialize_model(m, d)
+    if fused:
+        set_fused(m, d, True)
     return load_result
 
 
@@ -146,11 +151,19 @@ def update_colliders(load_result: ModelLoadResult):
     model_loader.update_colliders(
         load_result=load_result,
     )
+    m, d = load_result.model, load_result.data
+    if m.opt.fused:  # the fused force kernel bakes in the geom pairs
+        from bolt._src.cuda import pipeline
+        pipeline.rebuild(m, d)
     return
 
 
 def reinitialize_model(m: Model, d: Data, ):
-    """ Re-initialize the model (i.e., if any parameters have changed). """
+    """
+    Re-initialize the model (i.e., if any parameters have changed). With m.opt.fused, also rebuilds the fused kernels
+    and checks the model is still supported (a ValueError lists what isn't): call it after changing the model and
+    before capturing a graph
+    """
     for muscle in m.muscle_data:
         muscle_helper.adjust_norm_fiber_length_range(muscle, m.opt.contraction_type)
 
@@ -164,6 +177,10 @@ def reinitialize_model(m: Model, d: Data, ):
 
     d.world_reset.fill_(True)
     bolt.reset(m, d)
+
+    if m.opt.fused:  # Need to rebuild the kernels
+        from bolt._src.cuda import pipeline
+        pipeline.rebuild(m, d)
 
 
 def create_renderer(
@@ -324,6 +341,17 @@ def set_implicit_damping(m: Model, enabled: bool):
 
 def set_implicit_friction_damping(m: Model, enabled: bool):
     m.opt.implicit_friction_damping = enabled
+
+
+def set_fused(m: Model, d: Data, enabled: bool):
+    """
+    Runs fwd and step with the model's generated warp-per-world CUDA kernels (CUDA, EULER_ADAPTIVE). Raises a ValueError
+    listing what the fused kernels don't support in the model; builds them (or loads them from the cache) otherwise
+    """
+    if enabled:
+        from bolt._src.cuda import pipeline
+        pipeline.rebuild(m, d)
+    m.opt.fused = enabled
 
 
 def set_activation_type(m: Model, activation_type: ActivationType):

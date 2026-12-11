@@ -423,6 +423,7 @@ def make_options(
         integrator=integrator,
 
         use_linear_stop=False,
+        fused=False,
 
         # OpenSim uses 1e-5 rad and a 1e-10 geodesic accuracy, which float32 can't resolve
         wrap_smoothness_tol=WRAP_SMOOTHNESS_TOL,

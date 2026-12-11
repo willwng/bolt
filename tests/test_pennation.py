@@ -1,6 +1,5 @@
 """
-Validate Bolt's pennation model (bolt/_src/muscle/pennation.py) against OpenSim's MuscleFixedWidthPennationModel,
-which Thelen2003Muscle and Millard2012EquilibriumMuscle use.
+Validate pennation model (bolt/_src/muscle/pennation.py) against OpenSim's MuscleFixedWidthPennationModel.
 
 For every muscle of every test model, Bolt's functions and OpenSim's are evaluated on the same inputs over Bolt's
 fiber-length range [min, max]. Bolt's minimum fiber length is the larger of the pennation model's minimum and its
