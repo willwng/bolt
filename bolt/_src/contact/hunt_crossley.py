@@ -104,8 +104,9 @@ def _process_contacts_hc(
 
         force += f_friction * v_t / v_slip
 
-    # Implicit friction damping, for contacts with ground
-    if implicit_friction_damping and (body1 == 0) != (body2 == 0):
+    # Implicit friction damping, added to each moving body of the contact (for a contact between two moving bodies,
+    # e.g. the two feet, each as if the other were ground: a block-diagonal approximation of the two-body damper)
+    if implicit_friction_damping and (body1 != 0 or body2 != 0):
         T = wp.identity(3, dtype=float) - wp.outer(normal, normal)
         C = f * ((ud + 2.0 * (us - ud)) / transition_velocity + uv) * T  # the slope at zero slip, in all directions
         if v_slip > BOLT_MINVAL:
@@ -119,13 +120,12 @@ def _process_contacts_hc(
             t_hat = v_t / v_slip
             along = wp.outer(t_hat, t_hat)
             C = wp.max(slope, 0.0) * along + (f_friction / v_slip) * (T - along)
-        moving = body1
-        X_GB = X_GB_1
-        if body1 == 0:
-            moving = body2
-            X_GB = X_GB_2
-        r = location - wp.transform_get_translation(X_GB)
-        wp.atomic_add(body_C_contact_out[worldid], moving, math.point_damper_matrix(r, C))
+        if body1 != 0:
+            r1 = location - wp.transform_get_translation(X_GB_1)
+            wp.atomic_add(body_C_contact_out[worldid], body1, math.point_damper_matrix(r1, C))
+        if body2 != 0:
+            r2 = location - wp.transform_get_translation(X_GB_2)
+            wp.atomic_add(body_C_contact_out[worldid], body2, math.point_damper_matrix(r2, C))
 
     # Apply forces to bodies
     wp.atomic_add(body_F_contact_out[worldid], body1,
