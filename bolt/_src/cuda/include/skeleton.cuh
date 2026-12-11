@@ -1,16 +1,19 @@
-// The fused skeleton kernels: one warp per world, lane l owns bodies l, l + 32, ... (its slots k < NSLOT: one up to
-// 32 bodies), the tree swept one level at a time (a lane's bodies of the level in slot order) with a __syncwarp()
-// between levels and the values other lanes read (parent and child poses, velocities, inertias) in the world's shared
-// memory. Every Data field the replaced Warp kernels write is written, with the same values,
+// The fused skeleton kernels: for the kinematics one warp per world, lane l owns bodies l, l + 32, ... (its slots
+// k < NSLOT: one up to 32 bodies); for the dynamics DYN_WPW worlds per warp (dyn_world). The tree is swept one level at
+// a time (a lane's bodies of the level in order) with a __syncwarp() between levels and the values other lanes read
+// (parent and child poses, velocities, inertias) in the world's shared memory. Every Data field the replaced Warp
+// kernels write is written, with the same values,
 // except the articulated-body intermediates nothing else reads (body_P, body_PPlus, body_eps, body_zPlus), and the
 // outputs only the observations read, which only the OBSERVE variants write (kin_kernel<true>, dyn_world<true>).
 //
 // Include after the generated model header, which defines namespace model: the sizes (NB, NQ, NV, NLEV, NFN, NCST,
-// NSCR, WPB, NSLOT), the level offsets LEV_OFF (bodies are numbered level by level), and the per-body tables PARENT,
-// TYPE, QADR, DADR, NDOF, CST, FREE_ON_GROUND, children lists (ABA: the Model's body_children; SUB: by parent id,
-// including the roots under ground), the function counts, the set of mobilizer types MOB_TYPES, and the coordinate
-// couplers' (NCPL, their functions the last NCPL) coordinates' and dofs' addresses CPL_INDEP_Q, CPL_INDEP_D, CPL_DEP_Q,
-// CPL_DEP_D, and the number of moving path point functions the substeps write (NMOVFN, before the couplers').
+// NSCR, WPB, NSLOT; the dynamics' DYN_WPW, DYN_WARPS, NDI), the level offsets LEV_OFF, LEV_BEGIN (bodies are numbered
+// level by level) and the widest level's bodies LEV_MAXW, and the per-body tables PARENT, TYPE, QADR, DADR, NDOF, CST,
+// FREE_ON_GROUND, DYN_BODY (DynBody), children lists (ABA: the Model's body_children, CHILD_I their indices in their
+// level; SUB: by parent id, including the roots under ground), the function counts, the set of mobilizer types
+// MOB_TYPES, and the coordinate couplers' (NCPL, their functions the last NCPL) coordinates' and dofs' addresses
+// CPL_INDEP_Q, CPL_INDEP_D, CPL_DEP_Q, CPL_DEP_D, and the number of moving path point functions the substeps write
+// (NMOVFN, before the couplers').
 #pragma once
 
 #include <type_traits>
@@ -109,9 +112,9 @@ struct DynArgs {
     const float* coupler_scale;
 };
 
-// Loops over the tree levels, root to tips (for_levels) or tips to root (for_levels_down), calling f(l) with the
-// warp synchronized after each level. Not unrolled: an unrolled sweep inlines the per-body work once per level, and
-// the code outgrows the instruction cache
+// Loops over the tree levels from begin, root to tips (for_levels) or tips to begin (for_levels_down), calling f(l)
+// with the warp synchronized after each level. Not unrolled: an unrolled sweep inlines the per-body work once per
+// level, and the code outgrows the instruction cache
 template <typename F> __device__ __forceinline__ void for_levels(int begin, F&& f) {
 #pragma unroll 1
     for (int l = begin; l < model::NLEV; ++l) {
@@ -119,9 +122,9 @@ template <typename F> __device__ __forceinline__ void for_levels(int begin, F&& 
         __syncwarp();
     }
 }
-template <typename F> __device__ __forceinline__ void for_levels_down(F&& f) {
+template <typename F> __device__ __forceinline__ void for_levels_down(int begin, F&& f) {
 #pragma unroll 1
-    for (int l = model::NLEV - 1; l >= 0; --l) {
+    for (int l = model::NLEV - 1; l >= begin; --l) {
         f(l);
         __syncwarp();
     }
@@ -165,21 +168,25 @@ struct KinShared {
     };
 };
 
-// The dynamics' per-dof arrays, copied in (H, ufrc) or out (G, DI, qacc) by the whole warp at once, so the sweeps never
-// wait on global memory. A body's P+ and z+ are stored shifted to its parent (by its phi), so siblings shift in
-// parallel and the parent only adds them up (the same operations as the per-stage kernels, where the parent shifts
-// each child)
+// A world's dynamics in shared memory: the per-dof arrays, copied in (H, ufrc) or out (G, DI, qacc) by the world's
+// lanes at once, so the sweeps never wait on global memory, and what the sweeps pass between levels. A body's P+ and
+// z+ are stored shifted to its parent (by its phi), so siblings shift in parallel and the parent only adds them up (the
+// same operations as the per-stage kernels, where the parent shifts each child), by the body's index in its level, in
+// the row of its level's parity: a level's sweep reads its children's row and overwrites the other one, whose values
+// its parents' level has read (and likewise the accelerations A, from the root). Small: the worlds a multiprocessor
+// runs at once share its shared memory
 struct DynShared {
     static constexpr int NCPL = model::NCPL > 0 ? model::NCPL : 1;
     spatial_vector H[model::NV];
-    float ufrc[model::NV];
     spatial_vector G[model::NV];
-    spatial_vector DI[model::NV];
+    float DI[model::NDI > 0 ? model::NDI : 1];  // a body's ndof^2 floats (store_nn) at its DynBody::diadr
+    float eps[model::NV];  // the generalized forces ufrc, replaced by eps in the inward pass
     float qacc[model::NV];
-    // The P+ until the inertias are done, then the coordinate couplers' solves (dyn_world): for each coupler k,
-    // Y_k = M^-1 G^T e_k and its body accelerations A_k, then each coupler's scale f'(q_indep) and the multipliers
+    // The P+ until the inward pass is done, then the coordinate couplers' solves (dyn_world): for each coupler k,
+    // Y_k = M^-1 G^T e_k (eps_k until its outward pass) and its body accelerations A_k, then each coupler's scale
+    // f'(q_indep) and the multipliers
     union {
-        ArticulatedInertia PPlus_shifted[model::NB];
+        ArticulatedInertia PPlus[2][model::LEV_MAXW];
         struct {
             spatial_vector A[NCPL][model::NB];
             float Y[NCPL][model::NV];
@@ -187,8 +194,8 @@ struct DynShared {
             float lambda[NCPL];
         } cpl;
     };
-    spatial_vector zPlus_shifted[model::NB];
-    spatial_vector A[model::NB];
+    spatial_vector zPlus[2][model::LEV_MAXW];
+    spatial_vector A[2][model::LEV_MAXW];  // the outward pass's accelerations
 };
 
 // Evaluates every function (custom joints, moving sites, couplers), lanes strided over each kind, keeping the
@@ -407,7 +414,7 @@ __device__ inline void kin_position(const KinArgs& a, int w, int lane, KinShared
     __syncwarp();
 
     // Subtree centers of mass, deepest level first (_subtree_com: a parent adds its children in decreasing id order)
-    for_levels_down([&](int l) {
+    for_levels_down(0, [&](int l) {
         for_slots([&](int k) {
             const auto [b, lev, type, qadr, dadr, ndof, cid, pid, active] = ys[k];
             if (active && lev == l) {
@@ -613,7 +620,7 @@ template <bool OBS, bool PROJECT = false> __device__ inline void kin_kernel(cons
 // One body's ABI step, dispatched on its dof count (h: the implicit damping's step)
 __device__ inline ArticulatedInertia abi_dispatch(int ndof, const ArticulatedInertia& P, const spatial_vector* H,
                                                   const float* arm, const float* damp, float h, spatial_vector* G,
-                                                  spatial_vector* DI) {
+                                                  float* DI) {
     constexpr bool ID = model::IMPLICIT_DAMPING;
     switch (ndof) {
         case 1: return abi_body<1, ID>(P, H, arm, damp, h, G, DI);
@@ -654,7 +661,7 @@ __device__ inline spatial_vector inward_dispatch(int ndof, const spatial_vector&
 
 __device__ inline spatial_vector outward_dispatch(int ndof, const spatial_vector& APlus, const spatial_vector& eps,
                                                   const spatial_vector& a, const spatial_vector* H,
-                                                  const spatial_vector* G, const spatial_vector* DI, float* udot) {
+                                                  const spatial_vector* G, const float* DI, float* udot) {
     switch (ndof) {
         case 1: return udot_outward<1>(APlus, eps, a, H, G, DI, udot);
         case 2: return udot_outward<2>(APlus, eps, a, H, G, DI, udot);
@@ -665,116 +672,113 @@ __device__ inline spatial_vector outward_dispatch(int ndof, const spatial_vector
     }
 }
 
-// Copies the N elements of a world's array, the warp's lanes striding over its floats (coalesced). Unrolled, so all
-// the loads are in flight at once
+// The dynamics' warps: DYN_WPW worlds each (DYN_LPW lanes per world), so the level sweeps, a few bodies wide, keep more
+// lanes busy than one world could. A world's lane j has the bodies j, j + DYN_LPW, ... of each level in the sweeps, and
+// of the whole tree in the per-body work
+constexpr int DYN_LPW = 32 / model::DYN_WPW;
+static_assert(DYN_LPW * model::DYN_WPW == 32, "skeleton_spec's DYN_WPW: a power of two");
+
+// The lane index of a done world's lanes: past every loop's end, so they only join the warp's synchronizations
+constexpr int NO_LANE = 1 << 20;
+
+// A body's constants in the sweeps, from one load of model::DYN_BODY: its dofs, its DI's address (DynShared::DI), its
+// children's (ABA_CHILDREN), its parent's index in its level
+struct DynBody {
+    int b, i, dadr, ndof, diadr, ch_begin, ch_end, parent_i;  // (i: b's index in its level)
+};
+
+// Calls f(y) for the bodies y of level l of a world's lane j
+template <typename F> __device__ __forceinline__ void for_level_bodies(int l, int j, F&& f) {
+    const int begin = model::LEV_BEGIN[l], end = model::LEV_BEGIN[l + 1];
+#pragma unroll 1
+    for (int i = j; i < end - begin; i += DYN_LPW) {
+        const int b = begin + i;
+        const int4 t = model::DYN_BODY[b];
+        f(DynBody{b, i, t.x, t.y & 0xff, t.y >> 8, t.z & 0xffff, t.z >> 16, t.w});
+    }
+}
+
+// Copies the N elements of a world's array, the world's lanes (j) striding over its floats (coalesced). Unrolled, so
+// all the loads are in flight at once
 template <int N, typename T>
-__device__ inline void warp_copy(T* __restrict__ dst, const T* __restrict__ src, int lane) {
-    static_assert(sizeof(T) % sizeof(float) == 0, "warp_copy copies floats");
+__device__ inline void world_copy(T* __restrict__ dst, const T* __restrict__ src, int j) {
+    static_assert(sizeof(T) % sizeof(float) == 0, "world_copy copies floats");
     constexpr int n = N * int(sizeof(T) / sizeof(float));
     float* d = reinterpret_cast<float*>(dst);
     const float* s = reinterpret_cast<const float*>(src);
 #pragma unroll
-    for (int i = 0; i < n; i += 32)
-        if (i + lane < n) d[i + lane] = s[i + lane];
+    for (int i = 0; i < n; i += DYN_LPW)
+        if (i + j < n) d[i + j] = s[i + j];
 }
 
-// The articulated-body solve of a world (lane: its bodies lane + 32 k, s: the world's shared memory):
+// A body's eps (s: its dofs' entries), zero-padded
+__device__ inline spatial_vector load_eps(const float* s, int ndof) {
+    spatial_vector e;
+#pragma unroll
+    for (int i = 0; i < 6; ++i) e[i] = i < ndof ? s[i] : 0.0f;
+    return e;
+}
+__device__ inline void store_eps(float* s, int ndof, const spatial_vector& e) {
+#pragma unroll
+    for (int i = 0; i < 6; ++i)
+        if (i < ndof) s[i] = e[i];
+}
+
+// The articulated-body solve of a world (j: its lane, NO_LANE for a done world's, s: its shared memory):
 // realize_articulated_body_inertia, then calc_udot's solve_udot, then, with coordinate couplers,
 // constraints.constrain_accelerations. Writes qacc; with OBSERVE also the intermediates only the user API and
 // post-processing read (mob_G, mob_DI, body_articulated_centrifugal_force, body_A_GB), which the substeps skip. With
 // implicit damping (model::IMPLICIT_DAMPING, IMPLICIT_FRICTION_DAMPING): for a step of
-// implicit_step_scale * actual_step_size
+// implicit_step_scale * actual_step_size. The ground (body 0, the only body of level 0) has no dofs and no parent: the
+// sweeps skip it
 template <bool OBSERVE>
-__device__ inline void dyn_world(const DynArgs& a, int w, int lane, DynShared& s, float implicit_step_scale) {
-    // A body's constants and the state it carries between the sweeps. The ground (body 0, the only body of level 0) has
-    // no dofs and no parent: the sweeps skip it
-    struct DynBody {
-        bool active;
-        int b, lev, dadr, ndof, pid, child_begin, child_end;
-        vec3 phi;
-        spatial_vector z, coriolis, eps;  // z: the inward pass's start
-    } ys[model::NSLOT];
-    for_slots([&](int k) {
-        DynBody& y = ys[k];
-        y.b = lane + 32 * k;
-        y.active = y.b > 0 && y.b < model::NB;
-        y.lev = y.active ? model::LEVEL[y.b] : -1;
-        y.dadr = 0, y.ndof = 0, y.pid = 0, y.child_begin = 0, y.child_end = 0;
-        if (y.active) {
-            y.dadr = model::DADR[y.b], y.ndof = model::NDOF[y.b], y.pid = model::PARENT[y.b];
-            y.child_begin = model::ABA_ADR[y.b], y.child_end = model::ABA_ADR[y.b + 1];
-            y.phi = a.mob_phi[w * model::NB + y.b];
-        }
-    });
-
+__device__ inline void dyn_world(const DynArgs& a, int w, int j, DynShared& s, float implicit_step_scale) {
     float h = 0.0f;  // the implicit damping's step
     if constexpr (model::IMPLICIT_DAMPING || model::IMPLICIT_FRICTION_DAMPING)
-        h = a.actual_step_size[w] * implicit_step_scale;
+        if (j != NO_LANE) h = a.actual_step_size[w] * implicit_step_scale;
+    world_copy<model::NV>(s.H, a.mob_H + w * model::NV, j);
+    world_copy<model::NV>(s.eps, a.ufrc_total + w * model::NV, j);
+    if (j == 0) s.A[0][0] = a.body_A_GB[w * model::NB];  // the ground's: -gravity without explicit gravity
+    __syncwarp();
 
-    {  // (P's scope: its registers are free for the solve)
-        // _initialize_articulated_inertia (loaded first, with the copies' loads in flight): M, + h C with implicit
-        // friction damping
-        ArticulatedInertia P[model::NSLOT];
-        for_slots([&](int k) {
-            const int bw = w * model::NB + ys[k].b;
-            if (ys[k].active) {
-                P[k] = spatial_to_articulated(a.body_Mk_G[bw]);
-                if constexpr (model::IMPLICIT_FRICTION_DAMPING)
-                    P[k] = articulated_add(P[k], contact_damping_inertia(h, a.body_C_contact[bw]));
-            }
-        });
-        warp_copy<model::NV>(s.H, a.mob_H + w * model::NV, lane);
-        warp_copy<model::NV>(s.ufrc, a.ufrc_total + w * model::NV, lane);
-        if (lane == 0) s.A[0] = a.body_A_GB[w * model::NB];  // the ground's: -gravity without explicit gravity
-        __syncwarp();
-        // Deepest level first: add the children's P+, then P+, G, DI (_articulated_inertia_body)
-        for_levels_down([&](int l) {
-            for_slots([&](int k) {
-                const DynBody& y = ys[k];
-                if (y.lev == l) {
-                    for (int j = y.child_begin; j < y.child_end; ++j)
-                        P[k] = articulated_add(P[k], s.PPlus_shifted[model::ABA_CHILDREN[j]]);
-                    ArticulatedInertia PPlus = abi_dispatch(y.ndof, P[k], s.H + y.dadr, a.dof_armature + y.dadr,
-                                                            a.dof_damping + y.dadr, h, s.G + y.dadr, s.DI + y.dadr);
-                    s.PPlus_shifted[y.b] = articulated_shift(PPlus, y.phi);
-                }
-            });
-        });
-        // _articulated_body_velocity, and the inward pass's z = c - F (_udot_inward_body)
-        for_slots([&](int k) {
-            DynBody& y = ys[k];
-            const int bw = w * model::NB + y.b;
-            if (y.active) {
-                y.coriolis = a.mob_coriolis_acc[bw];
-                spatial_vector c = wp::add(articulated_mul(P[k], y.coriolis), a.body_gyro_force[bw]);
-                if (OBSERVE) a.body_articulated_centrifugal_force[bw] = c;
-                y.z = wp::sub(c, a.body_F[bw]);
-            }
-        });
-    }
-
-    // Inward pass, deepest level first (_udot_inward_body)
-    for_levels_down([&](int l) {
-        for_slots([&](int k) {
-            DynBody& y = ys[k];
-            if (y.lev == l) {
-                for (int j = y.child_begin; j < y.child_end; ++j)
-                    y.z = wp::add(y.z, s.zPlus_shifted[model::ABA_CHILDREN[j]]);
-                spatial_vector zPlus = inward_dispatch(y.ndof, y.z, s.ufrc + y.dadr, s.H + y.dadr, s.G + y.dadr, y.eps);
-                s.zPlus_shifted[y.b] = multiply_phi(y.phi, zPlus);
-            }
+    // Deepest level first, a body after its children: the inertias (_initialize_articulated_inertia: M, + h C with
+    // implicit friction damping; then add the children's P+, then P+, G, DI: _articulated_inertia_body), then
+    // _articulated_body_velocity and the inward pass (_udot_inward_body: z = c - F, add the children's z+, then eps,
+    // z+). The levels' P+ and z+ alternate between two rows of the world's shared memory
+    for_levels_down(1, [&](int l) {
+        for_level_bodies(l, j, [&](const DynBody& y) {
+            const int bw = w * model::NB + y.b, dadr = y.dadr;
+            const vec3 phi = a.mob_phi[bw];
+            const spatial_vector coriolis = a.mob_coriolis_acc[bw], gyro = a.body_gyro_force[bw], F = a.body_F[bw];
+            ArticulatedInertia P = spatial_to_articulated(a.body_Mk_G[bw]);
+            if constexpr (model::IMPLICIT_FRICTION_DAMPING)
+                P = articulated_add(P, contact_damping_inertia(h, a.body_C_contact[bw]));
+            for (int ch = y.ch_begin; ch < y.ch_end; ++ch)
+                P = articulated_add(P, s.PPlus[(l + 1) & 1][model::CHILD_I[ch]]);
+            ArticulatedInertia PPlus = abi_dispatch(y.ndof, P, s.H + dadr, a.dof_armature + dadr, a.dof_damping + dadr,
+                                                    h, s.G + dadr, s.DI + y.diadr);
+            s.PPlus[l & 1][y.i] = articulated_shift(PPlus, phi);
+            spatial_vector c = wp::add(articulated_mul(P, coriolis), gyro);
+            if (OBSERVE) a.body_articulated_centrifugal_force[bw] = c;
+            spatial_vector z = wp::sub(c, F);
+            for (int ch = y.ch_begin; ch < y.ch_end; ++ch) z = wp::add(z, s.zPlus[(l + 1) & 1][model::CHILD_I[ch]]);
+            spatial_vector eps;
+            spatial_vector zPlus = inward_dispatch(y.ndof, z, s.eps + dadr, s.H + dadr, s.G + dadr, eps);
+            store_eps(s.eps + dadr, y.ndof, eps);
+            s.zPlus[l & 1][y.i] = multiply_phi(phi, zPlus);
         });
     });
 
     // Outward pass (_udot_outward_body)
     for_levels(1, [&](int l) {
-        for_slots([&](int k) {
-            const DynBody& y = ys[k];
-            if (y.lev == l) {
-                spatial_vector APlus = multiply_phi_transpose(y.phi, s.A[y.pid]);
-                s.A[y.b] = outward_dispatch(y.ndof, APlus, y.eps, y.coriolis, s.H + y.dadr, s.G + y.dadr,
-                                            s.DI + y.dadr, s.qacc + y.dadr);
-            }
+        for_level_bodies(l, j, [&](const DynBody& y) {
+            const int bw = w * model::NB + y.b, dadr = y.dadr;
+            const spatial_vector coriolis = a.mob_coriolis_acc[bw];
+            spatial_vector APlus = multiply_phi_transpose(a.mob_phi[bw], s.A[(l - 1) & 1][y.parent_i]);
+            const spatial_vector A = outward_dispatch(y.ndof, APlus, load_eps(s.eps + dadr, y.ndof), coriolis,
+                                                      s.H + dadr, s.G + dadr, s.DI + y.diadr, s.qacc + dadr);
+            s.A[l & 1][y.i] = A;
+            if (OBSERVE) a.body_A_GB[bw] = A;
         });
     });
 
@@ -784,8 +788,8 @@ __device__ inline void dyn_world(const DynArgs& a, int w, int lane, DynShared& s
         // ground still, reusing G and DI
         constexpr int NCPL = DynShared::NCPL;
         const vec3* fn = a.cst_fn_output + w * model::NFN + model::NFN - NCPL;  // (the couplers' functions come last)
-        for (int k = lane; k < NCPL; k += 32) s.cpl.scale_df[k] = a.coupler_scale[k] * fn[k][1];
-        if (lane == 0) {
+        for (int k = j; k < NCPL; k += DYN_LPW) s.cpl.scale_df[k] = a.coupler_scale[k] * fn[k][1];
+        if (j == 0) {
 #pragma unroll 1
             for (int k = 0; k < NCPL; ++k) s.cpl.A[k][0] = spatial_vector();
         }
@@ -794,39 +798,36 @@ __device__ inline void dyn_world(const DynArgs& a, int w, int lane, DynShared& s
         for (int k = 0; k < NCPL; ++k) {
             const int dep = model::CPL_DEP_D[k], indep = model::CPL_INDEP_D[k];
             spatial_vector* A_k = s.cpl.A[k];
-            spatial_vector z_k[model::NSLOT], eps_k[model::NSLOT];
-            // The generalized force on a slot's dofs
-            auto force = [&](const DynBody& y, float (&f)[6]) {
+            float* Y_k = s.cpl.Y[k];  // (eps_k until the outward pass)
+            for_levels_down(1, [&](int l) {
+                for_level_bodies(l, j, [&](const DynBody& y) {
+                    const int dadr = y.dadr;
+                    float f[6];  // the generalized force on the body's dofs
 #pragma unroll
-                for (int i = 0; i < 6; ++i)
-                    f[i] = y.dadr + i == dep ? 1.0f : y.dadr + i == indep ? -s.cpl.scale_df[k] : 0.0f;
-            };
-            for_levels_down([&](int l) {
-                for_slots([&](int j) {
-                    const DynBody& y = ys[j];
-                    if (y.lev == l) {
-                        float f[6];
-                        force(y, f);
-                        for (int c = y.child_begin; c < y.child_end; ++c)
-                            z_k[j] = wp::add(z_k[j], s.zPlus_shifted[model::ABA_CHILDREN[c]]);
-                        s.zPlus_shifted[y.b] = multiply_phi(
-                            y.phi, inward_dispatch(y.ndof, z_k[j], f, s.H + y.dadr, s.G + y.dadr, eps_k[j]));
-                    }
+                    for (int r = 0; r < 6; ++r)
+                        f[r] = dadr + r == dep ? 1.0f : dadr + r == indep ? -s.cpl.scale_df[k] : 0.0f;
+                    spatial_vector z;
+                    for (int ch = y.ch_begin; ch < y.ch_end; ++ch)
+                        z = wp::add(z, s.zPlus[(l + 1) & 1][model::CHILD_I[ch]]);
+                    spatial_vector eps;
+                    spatial_vector zPlus = inward_dispatch(y.ndof, z, f, s.H + dadr, s.G + dadr, eps);
+                    store_eps(Y_k + dadr, y.ndof, eps);
+                    s.zPlus[l & 1][y.i] = multiply_phi(a.mob_phi[w * model::NB + y.b], zPlus);
                 });
             });
             for_levels(1, [&](int l) {
-                for_slots([&](int j) {
-                    const DynBody& y = ys[j];
-                    if (y.lev == l)
-                        A_k[y.b] = outward_dispatch(y.ndof, multiply_phi_transpose(y.phi, A_k[y.pid]), eps_k[j],
-                                                    spatial_vector(), s.H + y.dadr, s.G + y.dadr, s.DI + y.dadr,
-                                                    s.cpl.Y[k] + y.dadr);
+                for_level_bodies(l, j, [&](const DynBody& y) {
+                    const int dadr = y.dadr;
+                    spatial_vector APlus =
+                        multiply_phi_transpose(a.mob_phi[w * model::NB + y.b], A_k[model::PARENT[y.b]]);
+                    A_k[y.b] = outward_dispatch(y.ndof, APlus, load_eps(Y_k + dadr, y.ndof), spatial_vector(),
+                                                s.H + dadr, s.G + dadr, s.DI + y.diadr, Y_k + dadr);
                 });
             });
         }
         // (G Y) lambda = G udot_0 - b, the bias b = scale f''(q_indep) u_indep^2, by _coupler_solve's Gaussian
         // elimination (G M^-1 G^T is symmetric positive definite: no pivoting), on one lane
-        if (lane == 0) {
+        if (j == 0) {
             const float* u = a.qvel + w * model::NV;
             float GY[NCPL][NCPL], rhs[NCPL];
 #pragma unroll
@@ -834,7 +835,7 @@ __device__ inline void dyn_world(const DynArgs& a, int w, int lane, DynShared& s
                 const int dep = model::CPL_DEP_D[k], indep = model::CPL_INDEP_D[k];
                 const float sdf = s.cpl.scale_df[k];
 #pragma unroll
-                for (int j = 0; j < NCPL; ++j) GY[k][j] = s.cpl.Y[j][dep] - sdf * s.cpl.Y[j][indep];
+                for (int i = 0; i < NCPL; ++i) GY[k][i] = s.cpl.Y[i][dep] - sdf * s.cpl.Y[i][indep];
                 rhs[k] = s.qacc[dep] - sdf * s.qacc[indep] - a.coupler_scale[k] * fn[k][2] * u[indep] * u[indep];
             }
 #pragma unroll
@@ -856,41 +857,45 @@ __device__ inline void dyn_world(const DynArgs& a, int w, int lane, DynShared& s
         }
         __syncwarp();
         // udot = udot_0 - Y lambda, and likewise the bodies' accelerations
-        for (int i = lane; i < model::NV; i += 32) {
+        for (int i = j; i < model::NV; i += DYN_LPW) {
             float x = s.qacc[i];
 #pragma unroll 1
             for (int k = 0; k < NCPL; ++k) x -= s.cpl.lambda[k] * s.cpl.Y[k][i];
             s.qacc[i] = x;
         }
-        if (OBSERVE) {
-            for_slots([&](int j) {
-                const int b = ys[j].b;
-                if (!ys[j].active) return;
-                spatial_vector A = s.A[b];
+        if (OBSERVE) {  // (the outward pass's lane wrote the body's body_A_GB)
+            for (int l = 1; l < model::NLEV; ++l)
+                for_level_bodies(l, j, [&](const DynBody& y) {
+                    spatial_vector& A = a.body_A_GB[w * model::NB + y.b];
 #pragma unroll 1
-                for (int k = 0; k < NCPL; ++k) A = wp::sub(A, wp::mul(s.cpl.lambda[k], s.cpl.A[k][b]));
-                s.A[b] = A;
-            });
+                    for (int k = 0; k < NCPL; ++k) A = wp::sub(A, wp::mul(s.cpl.lambda[k], s.cpl.A[k][y.b]));
+                });
         }
         __syncwarp();
     }
-    warp_copy<model::NV>(a.qacc + w * model::NV, s.qacc, lane);
+    world_copy<model::NV>(a.qacc + w * model::NV, s.qacc, j);
     if (OBSERVE) {
-        warp_copy<model::NV>(a.mob_G + w * model::NV, s.G, lane);
-        warp_copy<model::NV>(a.mob_DI + w * model::NV, s.DI, lane);
-        for_slots([&](int k) {
-            if (ys[k].active) a.body_A_GB[w * model::NB + ys[k].b] = s.A[ys[k].b];
-        });
+        world_copy<model::NV>(a.mob_G + w * model::NV, s.G, j);
+        for (int l = 1; l < model::NLEV; ++l)  // DI's columns, zero-padded
+            for_level_bodies(l, j, [&](const DynBody& y) {
+                for (int i = 0; i < y.ndof; ++i) {
+                    spatial_vector col;
+                    for (int r = 0; r < y.ndof; ++r) col[r] = s.DI[y.diadr + i * y.ndof + r];
+                    a.mob_DI[w * model::NV + y.dadr + i] = col;
+                }
+            });
     }
 }
 
 template <bool OBSERVE>
 __device__ inline void dyn_kernel(const DynArgs& a, int nworld, float implicit_step_scale) {
-    static_assert(sizeof(DynShared) * model::WPB <= 48 * 1024, "skeleton_spec's WPB: too much shared memory");
-    __shared__ __align__(16) unsigned char storage[sizeof(DynShared) * model::WPB];
-    const int w = blockIdx.x * model::WPB + threadIdx.x / 32;
-    if (w >= nworld || a.integration_done[w]) return;
-    dyn_world<OBSERVE>(a, w, threadIdx.x % 32, reinterpret_cast<DynShared*>(storage)[threadIdx.x / 32],
+    constexpr int NW = model::DYN_WARPS * model::DYN_WPW;  // the block's worlds
+    static_assert(sizeof(DynShared) * NW <= 48 * 1024, "skeleton_spec's DYN_WARPS: too much shared memory");
+    __shared__ __align__(16) unsigned char storage[sizeof(DynShared) * NW];
+    const int i = threadIdx.x / DYN_LPW, w = blockIdx.x * NW + i;
+    const bool live = w < nworld && !a.integration_done[w];
+    if (__all_sync(0xffffffffu, !live)) return;  // (uniform per warp)
+    dyn_world<OBSERVE>(a, w, live ? threadIdx.x % DYN_LPW : NO_LANE, reinterpret_cast<DynShared*>(storage)[i],
                        implicit_step_scale);
 }
 

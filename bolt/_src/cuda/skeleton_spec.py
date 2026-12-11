@@ -17,8 +17,11 @@ import numpy as np
 from bolt.types import MobilizerType
 
 SUPPORTED_DOFNUM = (0, 1, 2, 3, 4, 6)
-WORLDS_PER_BLOCK = 4  # at most: fewer when a world's shared memory (_shared_bytes) would exceed SHARED_BUDGET
+WORLDS_PER_BLOCK = 4  # at most: fewer when a world's shared memory (_kin_shared_bytes) would exceed SHARED_BUDGET
 SHARED_BUDGET = 40 * 1024  # bytes of shared memory per block (the kernels static_assert the 48 KiB limit)
+# The dynamics' worlds per warp, at most: fewer when the widest level has more bodies than a world's lanes. Their level
+# sweeps keep a few lanes per world busy, so several worlds share a warp's instructions
+DYN_WORLDS_PER_WARP = 4
 
 
 @dataclasses.dataclass(frozen=True)
@@ -59,6 +62,9 @@ class SkeletonSpec:
     # too: 0 without moving points on point paths
     nmovingfn: int
     worlds_per_block: int
+    # The dynamics' launch: worlds per warp (a power of two) and warps per block
+    dyn_worlds_per_warp: int
+    dyn_warps: int
 
     def key(self) -> str:
         return hashlib.sha256(repr(self).encode()).hexdigest()[:16]
@@ -83,11 +89,28 @@ def check_supported(m, d) -> list[str]:
     return out
 
 
-def _shared_bytes(nb: int, nv: int, ncst: int, ncpl: int) -> int:
-    """ The larger of a world's bolt::KinShared and DynShared (include/skeleton.cuh), in bytes """
-    kin = 52 * nb + 48 * max(nv, 1) + max(72 * ncst, 64 * nb)
-    dyn = 80 * nv + 48 * nb + max(108 * nb, max(ncpl, 1) * (24 * nb + 4 * nv + 8))
-    return max(kin, dyn)
+def _kin_shared_bytes(nb: int, nv: int, ncst: int) -> int:
+    """ A world's bolt::KinShared (include/skeleton.cuh), in bytes """
+    return 52 * nb + 48 * max(nv, 1) + max(72 * ncst, 64 * nb)
+
+
+def _dyn_shared_bytes(nb: int, nv: int, ncpl: int, widest: int, ndi: int) -> int:
+    """ A world's bolt::DynShared, in bytes (widest: the widest level's bodies, ndi: the sum of ndof^2) """
+    return 56 * nv + 4 * max(ndi, 1) + 96 * widest + max(216 * widest, max(ncpl, 1) * (24 * nb + 4 * nv + 8))
+
+
+def _dyn_packing(lev_off, nb: int, nv: int, ncpl: int, ndi: int) -> tuple[int, int]:
+    """
+    The dynamics' worlds per warp and warps per block: up to WORLDS_PER_BLOCK worlds per block, in single-warp blocks
+    when the warp has several (the worlds a multiprocessor runs at once are bounded by their shared memory: small
+    blocks waste less of it)
+    """
+    widest = max(b - a for a, b in zip(lev_off, lev_off[1:]))
+    dyn_bytes = _dyn_shared_bytes(nb, nv, ncpl, widest, ndi)
+    wpw = DYN_WORLDS_PER_WARP
+    while wpw > 1 and (32 // wpw < widest or wpw * dyn_bytes > SHARED_BUDGET):
+        wpw //= 2
+    return wpw, max(1, min(WORLDS_PER_BLOCK // wpw, SHARED_BUDGET // (wpw * dyn_bytes)))
 
 
 def spec_from_model(m, d) -> SkeletonSpec:
@@ -112,6 +135,7 @@ def spec_from_model(m, d) -> SkeletonSpec:
     coupler_fn = m.coupler_fnadr.numpy().tolist() if m.ncoupler else []
     assert coupler_fn == list(range(m.nfunctions - m.ncoupler, m.nfunctions)), "the couplers' functions come last"
 
+    dyn_wpw, dyn_warps = _dyn_packing(lev_off, nb, m.nv, m.ncoupler, sum(int(n) ** 2 for n in ndof))
     free_on_ground = [bool(parent[b] == 0 and mob_type[b] == MobilizerType.FREE and b > 0) for b in range(nb)]
 
     moving = m.site_moving_fnadr.numpy()[:, 0] >= 0
@@ -142,8 +166,8 @@ def spec_from_model(m, d) -> SkeletonSpec:
         coupler_dep_qpos=_ints(m.coupler_dep_qposadr, m.ncoupler),
         coupler_dep_dof=_ints(m.coupler_dep_dofadr, m.ncoupler),
         nmovingfn=3 * int(moving.sum()) if pt_moving else 0,
-        worlds_per_block=max(1, min(WORLDS_PER_BLOCK,
-                                    SHARED_BUDGET // _shared_bytes(nb, m.nv, m.njnts_cst, m.ncoupler))),
+        worlds_per_block=max(1, min(WORLDS_PER_BLOCK, SHARED_BUDGET // _kin_shared_bytes(nb, m.nv, m.njnts_cst))),
+        dyn_worlds_per_warp=dyn_wpw, dyn_warps=dyn_warps,
     )
 
 
@@ -165,13 +189,27 @@ def _bool(v: bool) -> str:
     return "true" if v else "false"
 
 
-def _arr(ctype: str, name: str, values) -> str:
+def _arr(ctype: str, name: str, values, space: str = "__device__ const") -> str:
     values = list(values) or [0]
     if ctype == "bool":
         body = ", ".join(_bool(v) for v in values)
     else:
         body = ", ".join(str(int(v)) for v in values)
-    return f"__device__ const {ctype} {name}[{len(values)}] = {{{body}}};"
+    return f"{space} {ctype} {name}[{len(values)}] = {{{body}}};"
+
+
+def _level(s: SkeletonSpec, b: int) -> int:
+    return next(l for l in range(len(s.lev_off) - 1) if s.lev_off[l] <= b < s.lev_off[l + 1])
+
+
+def _dyn_body(s: SkeletonSpec) -> str:
+    """ bolt::DynBody's packed table: dofs' address; dof count | DI's address << 8; children's range (ABA_ADR, 16 bits
+    each); the parent's index in its level """
+    diadr = np.cumsum([0] + [n * n for n in s.ndof])
+    assert len(s.aba_children) < 1 << 15 and diadr[-1] < 1 << 23, "DYN_BODY's packing"
+    rows = [f"{{{s.dadr[b]}, {s.ndof[b] | int(diadr[b]) << 8}, {s.aba_adr[b] | s.aba_adr[b + 1] << 16}, "
+            f"{s.parent[b] - s.lev_off[_level(s, s.parent[b])]}}}" for b in range(s.nbody)]
+    return f"__device__ const int4 DYN_BODY[{s.nbody}] = {{{', '.join(rows)}}};"
 
 
 def generate_source(spec: SkeletonSpec) -> str:
@@ -192,9 +230,14 @@ def generate_source(spec: SkeletonSpec) -> str:
         f"constexpr bool IMPLICIT_DAMPING = {_bool(s.implicit_damping)}, "
         f"IMPLICIT_FRICTION_DAMPING = {_bool(s.implicit_friction_damping)};",
         f"constexpr int NCPL = {s.ncoupler}, NMOVFN = {s.nmovingfn};",
+        f"constexpr int DYN_WPW = {s.dyn_worlds_per_warp}, DYN_WARPS = {s.dyn_warps};",
         f"constexpr int LEV_OFF[{len(s.lev_off)}] = {{{', '.join(map(str, s.lev_off))}}};",
-        _arr("int", "LEVEL", [next(l for l in range(len(s.lev_off) - 1) if s.lev_off[l] <= b < s.lev_off[l + 1])
-                              for b in range(s.nbody)]),
+        _arr("int", "LEV_BEGIN", s.lev_off, "__constant__"),  # (read by all lanes at once)
+        f"constexpr int LEV_MAXW = {max(b - a for a, b in zip(s.lev_off, s.lev_off[1:]))};",
+        f"constexpr int NDI = {sum(n * n for n in s.ndof)};",
+        _dyn_body(s),
+        _arr("int", "CHILD_I", [c - s.lev_off[_level(s, c)] for c in s.aba_children]),
+        _arr("int", "LEVEL", [_level(s, b) for b in range(s.nbody)]),
         _arr("int", "PARENT", s.parent),
         _arr("int", "TYPE", s.mob_type),
         _arr("int", "QADR", s.qadr),

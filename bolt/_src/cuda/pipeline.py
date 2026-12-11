@@ -38,10 +38,11 @@ _ENTRY_POINTS = """
 #define BOLT_STAGE(ns) extern "C" __global__ void __launch_bounds__(32 * ns::WPB)
 BOLT_STAGE(model) bolt_kin(const __grid_constant__ bolt::KinArgs a, int n) { bolt::kin_kernel<true>(a, n); }
 BOLT_STAGE(model) bolt_kin_dyn(const __grid_constant__ bolt::KinArgs a, int n) { bolt::kin_kernel<false>(a, n); }
-BOLT_STAGE(model) bolt_dyn(const __grid_constant__ bolt::DynArgs a, int n, float implicit_step_scale) {
+#define BOLT_DYN extern "C" __global__ void __launch_bounds__(32 * model::DYN_WARPS)
+BOLT_DYN bolt_dyn(const __grid_constant__ bolt::DynArgs a, int n, float implicit_step_scale) {
     bolt::dyn_kernel<false>(a, n, implicit_step_scale);
 }
-BOLT_STAGE(model) bolt_dyn_obs(const __grid_constant__ bolt::DynArgs a, int n, float implicit_step_scale) {
+BOLT_DYN bolt_dyn_obs(const __grid_constant__ bolt::DynArgs a, int n, float implicit_step_scale) {
     bolt::dyn_kernel<true>(a, n, implicit_step_scale);
 }
 extern "C" __global__ void bolt_muscle_params(const __grid_constant__ bolt::MusArgs a) {
@@ -166,8 +167,9 @@ class FusedPipeline:
     # --- stages ---
 
     @staticmethod
-    def _launch(kernel, worlds_per_block: int, d, *extra):
-        kernel.launch((d.nworld + worlds_per_block - 1) // worlds_per_block, 32 * worlds_per_block, list(extra))
+    def _launch(kernel, worlds_per_block: int, d, *extra, worlds_per_warp: int = 1):
+        n = worlds_per_block * worlds_per_warp
+        kernel.launch((d.nworld + n - 1) // n, 32 * worlds_per_block, list(extra))
 
     def kinematics(self, m, d, observations: bool = True, project: bool = False):
         """
@@ -210,8 +212,8 @@ class FusedPipeline:
 
     def _accelerations(self, m, d, observe: bool, implicit_step_scale: float):
         """ dynamics() without the ground's acceleration (set by an earlier dynamics()) """
-        self._launch(self._dyn[observe], self.skeleton.worlds_per_block, d, args.pack(args.DYN, m, d), d.nworld,
-                     float(implicit_step_scale))
+        self._launch(self._dyn[observe], self.skeleton.dyn_warps, d, args.pack(args.DYN, m, d), d.nworld,
+                     float(implicit_step_scale), worlds_per_warp=self.skeleton.dyn_worlds_per_warp)
 
     # --- the pipeline ---
 

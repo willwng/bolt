@@ -36,15 +36,12 @@ template <int ND> __device__ inline typename DofMat<ND>::m6n load_cols(const spa
     return M;
 }
 
-// ND columns of a square ND x ND matrix, zero-padded to spatial vectors (math.store_mat66)
-template <int ND> __device__ inline void store_cols_nn(const typename DofMat<ND>::mnn& M, spatial_vector* out) {
+// A square ND x ND matrix by column, without padding (ND^2 floats)
+template <int ND> __device__ inline void store_nn(const typename DofMat<ND>::mnn& M, float* out) {
 #pragma unroll
-    for (int i = 0; i < ND; ++i) {
-        spatial_vector c;
+    for (int i = 0; i < ND; ++i)
 #pragma unroll
-        for (int r = 0; r < ND; ++r) c[r] = M.data[r][i];
-        out[i] = c;
-    }
+        for (int r = 0; r < ND; ++r) out[i * ND + r] = M.data[r][i];
 }
 
 template <int ND> __device__ inline void store_cols_6n(const typename DofMat<ND>::m6n& M, spatial_vector* out) {
@@ -57,12 +54,13 @@ template <int ND> __device__ inline void store_cols_6n(const typename DofMat<ND>
     }
 }
 
-// inertia._articulated_inertia_body after the children were added to P: P+, and G, DI stored by column. armature,
-// damping: the dofs'. IMPLICIT_DAMPING (m.opt.implicit_damping) adds h damping to D's diagonal after the armature
+// inertia._articulated_inertia_body after the children were added to P: P+, and G, DI stored by column (DI: ND^2
+// floats, see store_nn). armature, damping: the dofs'. IMPLICIT_DAMPING (m.opt.implicit_damping) adds h damping to
+// D's diagonal after the armature
 template <int ND, bool IMPLICIT_DAMPING>
 __device__ inline ArticulatedInertia abi_body(const ArticulatedInertia& P, const spatial_vector* __restrict__ H_cols,
                                               const float* armature, const float* damping, float h,
-                                              spatial_vector* G_out, spatial_vector* DI_out) {
+                                              spatial_vector* G_out, float* DI_out) {
     typedef typename DofMat<ND>::m6n m6n;
     typedef typename DofMat<ND>::mnn mnn;
     m6n H = load_cols<ND>(H_cols);
@@ -95,7 +93,7 @@ __device__ inline ArticulatedInertia abi_body(const ArticulatedInertia& P, const
     PPlus.M = symmetrize(PPlus.M);
     PPlus.J = symmetrize(PPlus.J);
     store_cols_6n<ND>(G, G_out);
-    store_cols_nn<ND>(DI, DI_out);
+    store_nn<ND>(DI, DI_out);
     return PPlus;
 }
 
@@ -134,7 +132,7 @@ __device__ inline spatial_vector udot_outward(const spatial_vector& APlus, const
                                               const spatial_vector& coriolis,
                                               const spatial_vector* __restrict__ H_cols,
                                               const spatial_vector* __restrict__ G_cols,
-                                              const spatial_vector* __restrict__ DI_cols, float* udot_out) {
+                                              const float* __restrict__ DI_cols, float* udot_out) {
     typedef typename DofMat<ND>::m6n m6n;
     typedef typename DofMat<ND>::mnn mnn;
     typedef typename DofMat<ND>::vn vn;
@@ -142,11 +140,9 @@ __device__ inline spatial_vector udot_outward(const spatial_vector& APlus, const
     m6n G = load_cols<ND>(G_cols);
     mnn DI;
 #pragma unroll
-    for (int i = 0; i < ND; ++i) {
-        spatial_vector c = DI_cols[i];
+    for (int i = 0; i < ND; ++i)
 #pragma unroll
-        for (int r = 0; r < ND; ++r) DI.data[r][i] = c[r];
-    }
+        for (int r = 0; r < ND; ++r) DI.data[r][i] = DI_cols[i * ND + r];
     vn eps;
 #pragma unroll
     for (int i = 0; i < ND; ++i) eps[i] = eps_padded[i];
