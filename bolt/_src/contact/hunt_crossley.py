@@ -119,7 +119,9 @@ def _process_contacts_hc(
                 slope -= f / transition_velocity * 4.0 * (us - ud) * vr * q * q
             t_hat = v_t / v_slip
             along = wp.outer(t_hat, t_hat)
-            C = wp.max(slope, 0.0) * along + (f_friction / v_slip) * (T - along)
+            # abs, not max(slope, 0): on the falling (Stribeck) branch a light body can slip into sticking within one
+            # step, and zero damping along the slip then limits the step size (most with Richardson extrapolation)
+            C = wp.abs(slope) * along + (f_friction / v_slip) * (T - along)
         if body1 != 0:
             r1 = location - wp.transform_get_translation(X_GB_1)
             wp.atomic_add(body_C_contact_out[worldid], body1, math.point_damper_matrix(r1, C))
