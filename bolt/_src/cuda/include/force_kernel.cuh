@@ -86,7 +86,9 @@ struct FrcShared {
     float muscle[fmodel::NV];
     float limit[fmodel::NLIMIT > 0 ? fmodel::NLIMIT : 1];
     float actuator[fmodel::NACT > 0 ? fmodel::NACT : 1];
+    unsigned short near[fmodel::NPAIR > 0 ? fmodel::NPAIR : 1];  // the pairs bounds_overlap keeps, in pair order
 };
+static_assert(fmodel::NPAIR <= 65536, "FrcShared::near holds pair indices as 16 bits");
 
 // math.step_function
 __device__ inline float step_function(float x, float t0, float t1, float v0, float v1) {
@@ -266,20 +268,40 @@ __device__ inline void forces_world(const FrcArgs& a, int w, int lane, FrcShared
         a.ufrc_total[i] = a.ufrc_applied[i] + muscle + actuator + limit + spring + damper;
     }
 
-    // Candidate pairs, 32 at a time (sorted by type pair, so a round's lanes mostly run the same collision): their
-    // contacts and Hunt-Crossley forces, each pushing contact's forces on its two bodies computed by its lane, then
-    // broadcast to the bodies' lanes (body b on lane b % 32, in its slot b / 32) and added in pair order: deterministic
-    // sums, without atomics. With implicit friction damping, the ground contacts' damping matrices the same way, to the
-    // moving body's lane
-    spatial_vector contact[fmodel::NSLOT];
-    ContactDamping damping[fmodel::NSLOT];
+    // The broadphase: the candidate pairs whose bounds overlap, compacted in pair order (most pairs are far apart, so
+    // the collisions then take a round or two instead of one per 32 candidates)
+    int nnear = 0;
     for (int base = 0; base < fmodel::NPAIR; base += 32) {
         const int p = base + lane;
+        const bool near = p < fmodel::NPAIR && bounds_overlap(fmodel::GEOM_TYPE[fmodel::PAIR_G1[p]],
+                                                              fmodel::GEOM_TYPE[fmodel::PAIR_G2[p]],
+                                                              s.geom[fmodel::PAIR_G1[p]], s.geom[fmodel::PAIR_G2[p]]);
+        const unsigned mask = __ballot_sync(0xffffffffu, near);
+        if (near) s.near[nnear + __popc(mask & ((1u << lane) - 1u))] = p;
+        nnear += __popc(mask);
+    }
+    __syncwarp();
+
+    // The near pairs, by rounds of 32: their contacts and Hunt-Crossley forces, each pushing contact's forces on its
+    // two bodies computed by its lane, then broadcast to the bodies' lanes (body b on lane b % 32, in its slot b / 32)
+    // and added in a fixed order: deterministic sums, without atomics. The order is the one of the candidate pairs by
+    // groups of 32 (sorted by type pair): a group's first contacts in pair order, then its second ones. So a round
+    // takes whole groups, and adds by group. With implicit friction damping, the ground contacts' damping matrices the
+    // same way, to the moving body's lane
+    spatial_vector contact[fmodel::NSLOT];
+    ContactDamping damping[fmodel::NSLOT];
+    for (int base = 0; base < nnear;) {
+        // The round's pairs: the near pairs from base up to the end of the last group that fits whole
+        const int i = base + lane;
+        const int p = i < nnear ? s.near[i] : -1;
+        const bool group_end = i < nnear && (i + 1 == nnear || s.near[i + 1] / 32 != p / 32);
+        const int nround = 32 - __clz(__ballot_sync(0xffffffffu, group_end));  // (a group has at most 32 pairs)
+        base += nround;
         int n = 0, b1 = 0, b2 = 0;
         Contact c[2];
         float curvature, stiffness, dissipation, transition_velocity;
         wp::vec_t<5, float> friction;
-        if (p < fmodel::NPAIR) {
+        if (lane < nround) {
             const int g1 = fmodel::PAIR_G1[p], g2 = fmodel::PAIR_G2[p];
             n = collide(fmodel::GEOM_TYPE[g1], fmodel::GEOM_TYPE[g2], s.geom[g1], s.geom[g2], c, curvature);
             if ((n > 0 && c[0].dist < 0.0f) || (n > 1 && c[1].dist < 0.0f)) {
@@ -288,39 +310,46 @@ __device__ inline void forces_world(const FrcArgs& a, int w, int lane, FrcShared
                 contact_params(a, g1, g2, friction, stiffness, dissipation, transition_velocity);
             }
         }
-        for (int k = 0; k < 2; ++k) {  // the pairs' first contacts, then their second ones (in pair order within each)
-            spatial_vector F1, F2;
-            vec3 force;
-            int moving = -1;  // a ground contact's other body (implicit friction damping)
-            if (fmodel::IMPLICIT_FRICTION_DAMPING && (b1 == 0) != (b2 == 0)) moving = b1 == 0 ? b2 : b1;
-            mat33 C;
-            const bool push = k < n && c[k].dist < 0.0f &&
-                              hunt_crossley(c[k], curvature, friction, stiffness, dissipation, transition_velocity,
-                                            X_GB[b1], V_GB[b1], X_GB[b2], V_GB[b2], force, moving >= 0 ? &C : nullptr);
-            vec3 r;  // the contact point from the moving body's origin
-            if (push) {
-                F1 = force_at_location(X_GB[b1], c[k].pos, wp::neg(force));
-                F2 = force_at_location(X_GB[b2], c[k].pos, force);
-                if (moving >= 0) r = wp::sub(c[k].pos, wp::transform_get_translation(X_GB[moving]));
-            }
-            for (unsigned mask = __ballot_sync(0xffffffffu, push); mask; mask &= mask - 1) {
-                const int src = __ffs(mask) - 1;
-                const int src_b1 = __shfl_sync(0xffffffffu, b1, src), src_b2 = __shfl_sync(0xffffffffu, b2, src);
-                const spatial_vector src_F1 = shfl(F1, src);
-                const spatial_vector src_F2(shfl(wp::spatial_top(F2), src), wp::neg(wp::spatial_bottom(src_F1)));
-#pragma unroll
-                for (int j = 0; j < fmodel::NSLOT; ++j) {
-                    if (lane + 32 * j == src_b1) contact[j] = wp::add(contact[j], src_F1);
-                    if (lane + 32 * j == src_b2) contact[j] = wp::add(contact[j], src_F2);
+        int moving = -1;  // a ground contact's other body (implicit friction damping)
+        if (fmodel::IMPLICIT_FRICTION_DAMPING && (b1 == 0) != (b2 == 0)) moving = b1 == 0 ? b2 : b1;
+        // By group: its pairs' first contacts, then their second ones
+        for (int first = 0; first < nround;) {
+            const int group = __shfl_sync(0xffffffffu, p, first) / 32;
+            const bool in_group = lane < nround && p / 32 == group;
+            first += __popc(__ballot_sync(0xffffffffu, in_group));
+            for (int k = 0; k < 2; ++k) {
+                spatial_vector F1, F2;
+                vec3 force;
+                mat33 C;
+                const bool push = in_group && k < n && c[k].dist < 0.0f &&
+                                  hunt_crossley(c[k], curvature, friction, stiffness, dissipation, transition_velocity,
+                                                X_GB[b1], V_GB[b1], X_GB[b2], V_GB[b2], force,
+                                                moving >= 0 ? &C : nullptr);
+                vec3 r;  // the contact point from the moving body's origin
+                if (push) {
+                    F1 = force_at_location(X_GB[b1], c[k].pos, wp::neg(force));
+                    F2 = force_at_location(X_GB[b2], c[k].pos, force);
+                    if (moving >= 0) r = wp::sub(c[k].pos, wp::transform_get_translation(X_GB[moving]));
                 }
-                if constexpr (fmodel::IMPLICIT_FRICTION_DAMPING) {
-                    const int src_moving = __shfl_sync(0xffffffffu, moving, src);
-                    if (src_moving >= 0) {  // (uniform)
-                        const vec3 src_r = shfl(r, src);
-                        const mat33 src_C = shfl(C, src);
+                for (unsigned mask = __ballot_sync(0xffffffffu, push); mask; mask &= mask - 1) {
+                    const int src = __ffs(mask) - 1;
+                    const int src_b1 = __shfl_sync(0xffffffffu, b1, src), src_b2 = __shfl_sync(0xffffffffu, b2, src);
+                    const spatial_vector src_F1 = shfl(F1, src);
+                    const spatial_vector src_F2(shfl(wp::spatial_top(F2), src), wp::neg(wp::spatial_bottom(src_F1)));
 #pragma unroll
-                        for (int j = 0; j < fmodel::NSLOT; ++j)
-                            if (lane + 32 * j == src_moving) add_point_damper(damping[j], src_r, src_C);
+                    for (int j = 0; j < fmodel::NSLOT; ++j) {
+                        if (lane + 32 * j == src_b1) contact[j] = wp::add(contact[j], src_F1);
+                        if (lane + 32 * j == src_b2) contact[j] = wp::add(contact[j], src_F2);
+                    }
+                    if constexpr (fmodel::IMPLICIT_FRICTION_DAMPING) {
+                        const int src_moving = __shfl_sync(0xffffffffu, moving, src);
+                        if (src_moving >= 0) {  // (uniform)
+                            const vec3 src_r = shfl(r, src);
+                            const mat33 src_C = shfl(C, src);
+#pragma unroll
+                            for (int j = 0; j < fmodel::NSLOT; ++j)
+                                if (lane + 32 * j == src_moving) add_point_damper(damping[j], src_r, src_C);
+                        }
                     }
                 }
             }

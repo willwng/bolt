@@ -93,7 +93,7 @@ def spec_from_model(m, d) -> ForceSpec:
     act_adr, act_id = _csr(m.nv, [(int(am["coordinate"]), i) for i, am in enumerate(acts)])
     stl = m.stl_contact.numpy() if m.nstlcontact else []
 
-    per_world = 32 * m.ngeom + 8 * m.nv + 4 * (m.nlimitforce + m.nactuator) + 64
+    per_world = 32 * m.ngeom + 8 * m.nv + 4 * (m.nlimitforce + m.nactuator) + 2 * len(pairs) + 64
     return ForceSpec(
         nbody=m.nbody, nq=m.nq, nv=m.nv, nlimit=m.nlimitforce, nact=m.nactuator,
         mob_type=tuple(int(x) for x in m.mob_type.numpy()),

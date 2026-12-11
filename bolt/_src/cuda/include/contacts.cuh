@@ -38,6 +38,19 @@ struct Contact {
     vec3 normal;
 };
 
+// The broadphase's bounds test of a pair (type1 <= type2): whether the geoms' bounding spheres (a plane's: its half
+// space) come within BOUNDS_MARGIN of each other. A pair it rejects has no contact with dist < 0 (the margin covers
+// collide's rounding), so skipping its collision changes no force
+constexpr float BOUNDS_MARGIN = 1.0e-3f;
+
+__device__ inline bool bounds_overlap(int type1, int type2, const Geom& g1, const Geom& g2) {
+    const float r2 = type2 == GEOM_CAPSULE ? g2.size[0] + g2.size[1] : g2.size[0];  // (a capsule's half length)
+    const vec3 d = wp::sub(g2.pos, g1.pos);
+    if (type1 == GEOM_PLANE) return wp::dot(d, g1.axis) - r2 < BOUNDS_MARGIN;
+    const float r = (type1 == GEOM_CAPSULE ? g1.size[0] + g1.size[1] : g1.size[0]) + r2 + BOUNDS_MARGIN;
+    return wp::dot(d, d) < r * r;
+}
+
 // collision_primitive_core.plane_sphere
 __device__ inline float plane_sphere(const vec3& n, const vec3& plane_pos, const vec3& sphere_pos, float r, vec3& pos) {
     float dist = wp::dot(wp::sub(sphere_pos, plane_pos), n) - r;
