@@ -1,9 +1,9 @@
 // The fused muscle kernel's point paths (muscle_pt_group): their lengths and lengthening speeds, their forces on the
 // bodies and on the moving points' coordinates, and their moment arms. One warp per world, its lanes over the world's
-// paths, then over its bodies, coordinates or dofs, with the sites' forces in the world's shared memory, summed in a
-// fixed order instead of with atomics. Mirrors point_path.py (_compute_path_kernel, apply_muscle_force_to_bodies,
-// _apply_unit_muscle_force_one_muscle_kernel, copy_ufrc_into_moment_arm), the sites' kinematics of
-// position._site_local_to_global and velocity._site_global_velocity, and post.compute_muscle_moments.
+// paths, then over chunks of its bodies' sites and its bodies, with the bodies' poses and the sites' forces in the
+// world's shared memory, summed in fixed orders instead of with atomics. Mirrors point_path.py (_compute_path_kernel,
+// apply_muscle_force_to_bodies, _apply_unit_muscle_force_one_muscle_kernel, copy_ufrc_into_moment_arm), the sites'
+// kinematics of position._site_local_to_global and velocity._site_global_velocity, and post.compute_muscle_moments.
 //
 // Included by muscle_kernel.cuh, after MusArgs and MusShared. The generated model header's point path tables
 // (muscle_spec.PointPathSpec) are placeholders without point paths (NPT == 0), whose code is compiled out.
@@ -13,19 +13,20 @@ namespace bolt {
 
 constexpr float COND_PATH_POINT_RANGE_TOL = 1.0e-5f;  // bolt.consts
 
-// A world's point path forces: each local site's (the sum of its segments' tension * direction) and each moving point's
-// generalized forces (per axis, its Jacobian row . its force)
+// A world's bodies' poses and velocities, and its point path forces: each local site's (the sum of its segments'
+// tension * direction), each moving point's generalized forces (per axis, its Jacobian row . its force) and the
+// bodies' partial sums
 struct PtShared {
+    transform X_GB[mmodel::NB > 0 ? mmodel::NB : 1];
+    spatial_vector V_GB[mmodel::NB > 0 ? mmodel::NB : 1];
     vec3 frc[mmodel::NPS > 0 ? mmodel::NPS : 1];
     float mov[mmodel::NMOV > 0 ? 3 * mmodel::NMOV : 1];
+    spatial_vector part[mmodel::NCHUNK > 0 ? mmodel::NCHUNK : 1];  // the bodies' forces, per chunk of their sites
 };
 
-// With OBS, in the info staging's memory once the contraction is done: the local sites' positions in ground, and one
-// path's moment arms in mobility (ufrc) and coordinate (qfrc) space
+// With OBS, in the info staging's memory once the contraction is done: the local sites' positions in ground
 struct PtObsShared {
     vec3 pos[mmodel::NPS > 0 ? mmodel::NPS : 1];
-    float ufrc[mmodel::NV > 0 ? mmodel::NV : 1];
-    float qfrc[mmodel::NQ];
 };
 
 // point_path.site_is_active of local site k: a conditional point only within its coordinate's range
@@ -66,22 +67,24 @@ __device__ inline vec3 site_station(const MusArgs& a, int w, int k, const quat& 
 __device__ inline vec3 jac_row(const mat33& jac, int i) { return vec3(jac.data[i][0], jac.data[i][1], jac.data[i][2]); }
 
 // _compute_path_kernel: the world's point paths' lengths and lengthening speeds (s.length, s.velocity), a lane per
-// path, from the active sites' positions and velocities in ground (velocity._site_global_velocity)
-__device__ inline void pt_paths(const MusArgs& a, int w, int lane, MusShared& s) {
+// path, from the active sites' positions and velocities in ground (velocity._site_global_velocity). Leaves each
+// segment's direction at its second site in pt.frc (zero at the other sites), for pt_site_forces
+__device__ inline void pt_paths(const MusArgs& a, int w, int lane, MusShared& s, PtShared& pt) {
     for (int p = lane; p < mmodel::NPT; p += 32) {
         const int k0 = mmodel::PT_LOC0[p], n = mmodel::PT_NUM[p];
         float length = 0.0f, velocity = 0.0f;
         bool first = true;  // no previous active site
         vec3 p1, v1;
         for (int k = k0; k < k0 + n; ++k) {
+            pt.frc[k] = vec3();
             if (!site_is_active(a, s, k)) continue;
             const int b = mmodel::SITE_BODY[k];
-            const transform X_GB = a.mob_X_GB[w * mmodel::NB + b];
+            const transform X_GB = pt.X_GB[b];
             const quat R_GB = wp::transform_get_rotation(X_GB);
             mat33 jac;
             const vec3 rel = wp::quat_rotate(R_GB, site_station(a, w, k, R_GB, &jac));
             const vec3 p2 = wp::add(wp::transform_get_translation(X_GB), rel);
-            const spatial_vector V_GB = a.body_V_GB[w * mmodel::NB + b];
+            const spatial_vector V_GB = pt.V_GB[b];
             vec3 v2 = wp::add(wp::spatial_bottom(V_GB), wp::cross(wp::spatial_top(V_GB), rel));
             if (mmodel::NMOV > 0 && mmodel::SITE_MOV[k] >= 0) {  // moving points also move relative to their body
                 const int t = mmodel::SITE_MOV[k];
@@ -93,6 +96,7 @@ __device__ inline void pt_paths(const MusArgs& a, int w, int lane, MusShared& s)
                 const float dist = wp::length(diff);
                 if (dist >= BOLT_MINVAL) {
                     const vec3 direction = wp::div(diff, dist);
+                    pt.frc[k] = direction;
                     length += dist;
                     velocity += wp::dot(wp::sub(v2, v1), direction);
                 }
@@ -107,33 +111,62 @@ __device__ inline void pt_paths(const MusArgs& a, int w, int lane, MusShared& s)
     }
 }
 
+// apply_moving_site_force of a path's moving points (its local sites k0..k0 + n): per axis, the Jacobian row . the
+// point's force (pt.mov)
+__device__ inline void pt_moving_forces(const MusArgs& a, int w, int k0, int n, PtShared& pt) {
+    if constexpr (mmodel::NMOV > 0) {
+        for (int k = k0; k < k0 + n; ++k) {
+            const int t = mmodel::SITE_MOV[k];
+            if (t < 0) continue;
+            mat33 jac;
+            site_station(a, w, k, wp::transform_get_rotation(pt.X_GB[mmodel::SITE_BODY[k]]), &jac);
+            for (int i = 0; i < 3; ++i) pt.mov[3 * t + i] = wp::dot(jac_row(jac, i), pt.frc[k]);
+        }
+    }
+}
+
 // apply_muscle_force_to_bodies' forces, a lane per path: each active segment's tension * direction on its first site
-// and minus that on its second, summed per site (pt.frc), then the moving points' generalized forces
-// (apply_moving_site_force, pt.mov). UNIT: for a unit tension (_apply_unit_muscle_force_one_muscle_kernel), also
-// storing the sites' positions (pos: zero for the inactive ones)
-template <bool UNIT>
-__device__ inline void pt_site_forces(const MusArgs& a, int w, int lane, const MusShared& s, PtShared& pt, vec3* pos) {
+// and minus that on its second, summed per site in pt.frc, in place of the directions pt_paths left there; then the
+// moving points' generalized forces
+__device__ inline void pt_site_forces(const MusArgs& a, int w, int lane, const MusShared& s, PtShared& pt) {
     for (int p = lane; p < mmodel::NPT; p += 32) {
         const int k0 = mmodel::PT_LOC0[p], n = mmodel::PT_NUM[p];
-        const float tension = UNIT ? 1.0f : s.actuation[mmodel::PT_MUSCLE[p]];
+        const float tension = s.actuation[mmodel::PT_MUSCLE[p]];
+        int k1 = -1;  // the previous active site
+        for (int k = k0; k < k0 + n; ++k) {
+            if (!site_is_active(a, s, k)) continue;
+            const vec3 f = wp::mul(tension, pt.frc[k]);  // (zero for a degenerate segment)
+            if (k1 >= 0) pt.frc[k1] = wp::add(pt.frc[k1], f);
+            pt.frc[k] = wp::neg(f);
+            k1 = k;
+        }
+        pt_moving_forces(a, w, k0, n, pt);
+    }
+}
+
+// pt_site_forces for a unit tension (_apply_unit_muscle_force_one_muscle_kernel) from the sites' positions, which it
+// stores in pos (zero for the inactive sites)
+__device__ inline void pt_unit_forces(const MusArgs& a, int w, int lane, const MusShared& s, PtShared& pt, vec3* pos) {
+    for (int p = lane; p < mmodel::NPT; p += 32) {
+        const int k0 = mmodel::PT_LOC0[p], n = mmodel::PT_NUM[p];
         for (int k = k0; k < k0 + n; ++k) pt.frc[k] = vec3();
         int k1 = -1;  // the previous active site
         vec3 p1;
         for (int k = k0; k < k0 + n; ++k) {
             if (!site_is_active(a, s, k)) {
-                if constexpr (UNIT) pos[k] = vec3();
+                pos[k] = vec3();
                 continue;
             }
-            const transform X_GB = a.mob_X_GB[w * mmodel::NB + mmodel::SITE_BODY[k]];
+            const transform X_GB = pt.X_GB[mmodel::SITE_BODY[k]];
             const quat R_GB = wp::transform_get_rotation(X_GB);
             const vec3 p2 =
                 wp::add(wp::transform_get_translation(X_GB), wp::quat_rotate(R_GB, site_station(a, w, k, R_GB)));
-            if constexpr (UNIT) pos[k] = p2;
+            pos[k] = p2;
             if (k1 >= 0) {
                 const vec3 diff = wp::sub(p2, p1);
                 const float dist = wp::length(diff);
                 if (dist >= BOLT_MINVAL) {
-                    const vec3 f = wp::mul(tension, wp::div(diff, dist));
+                    const vec3 f = wp::div(diff, dist);
                     pt.frc[k1] = wp::add(pt.frc[k1], f);
                     pt.frc[k] = wp::sub(pt.frc[k], f);
                 }
@@ -141,34 +174,29 @@ __device__ inline void pt_site_forces(const MusArgs& a, int w, int lane, const M
             k1 = k;
             p1 = p2;
         }
-        if constexpr (mmodel::NMOV > 0) {
-            for (int k = k0; k < k0 + n; ++k) {
-                const int t = mmodel::SITE_MOV[k];
-                if (t < 0) continue;
-                mat33 jac;
-                site_station(a, w, k, wp::transform_get_rotation(a.mob_X_GB[w * mmodel::NB + mmodel::SITE_BODY[k]]),
-                             &jac);
-                for (int i = 0; i < 3; ++i) pt.mov[3 * t + i] = wp::dot(jac_row(jac, i), pt.frc[k]);
-            }
-        }
+        pt_moving_forces(a, w, k0, n, pt);
     }
 }
 
-// The bodies' muscle forces (body_F_muscle: the point paths are its only contributions, so it is assigned), a lane
-// per body: its sites' forces and their moments about its origin, in site order
-__device__ inline void pt_body_forces(const MusArgs& a, int w, int lane, const PtShared& pt) {
+// The bodies' muscle forces (body_F_muscle: the point paths are its only contributions, so it is assigned): the sites'
+// forces and their moments about their body's origin, summed a chunk of a body's sites per lane, then a body's chunks
+// per lane, in site order
+__device__ inline void pt_body_forces(const MusArgs& a, int w, int lane, PtShared& pt) {
+    for (int c = lane; c < mmodel::NCHUNK; c += 32) {
+        const quat R_GB = wp::transform_get_rotation(pt.X_GB[mmodel::CHUNK_BODY[c]]);
+        spatial_vector F;
+        for (int j = mmodel::CHUNK_ADR[c]; j < mmodel::CHUNK_ADR[c + 1]; ++j) {
+            const int k = mmodel::BODY_SITES[j];
+            const vec3 f = pt.frc[k];
+            const vec3 rel = wp::quat_rotate(R_GB, site_station(a, w, k, R_GB));
+            F = wp::add(F, sv(wp::cross(rel, f), f));
+        }
+        pt.part[c] = F;
+    }
+    __syncwarp();
     for (int b = lane; b < mmodel::NB; b += 32) {
         spatial_vector F;
-        const int j0 = mmodel::BODY_SITE_ADR[b], j1 = mmodel::BODY_SITE_ADR[b + 1];
-        if (j0 < j1) {
-            const quat R_GB = wp::transform_get_rotation(a.mob_X_GB[w * mmodel::NB + b]);
-            for (int j = j0; j < j1; ++j) {
-                const int k = mmodel::BODY_SITES[j];
-                const vec3 f = pt.frc[k];
-                const vec3 rel = wp::quat_rotate(R_GB, site_station(a, w, k, R_GB));
-                F = wp::add(F, sv(wp::cross(rel, f), f));
-            }
-        }
+        for (int c = mmodel::BODY_CHUNK_ADR[b]; c < mmodel::BODY_CHUNK_ADR[b + 1]; ++c) F = wp::add(F, pt.part[c]);
         a.body_F_muscle[w * mmodel::NB + b] = F;
     }
 }
@@ -198,71 +226,59 @@ __device__ inline void multiply_by_N_inv_transpose(int type, int ndof, const flo
     }
 }
 
-// compute_muscle_moments of the point paths (their muscle_moment_arm rows, every coordinate), path by path: the
-// generalized forces of a unit tension. J^T F a lane per dof: the sites' forces and their moments about the dof's
-// body's origin, over the sites on its subtree (operators.multiply_by_jacobian_transpose shifts the bodies' forces up
-// the tree); then N^-T a lane per body (forces.ufrc_to_qfrc), plus the moving points' forces
-// (copy_ufrc_into_moment_arm), and coupled on the coordinate couplers (constraints.couple_moment_arms)
+// compute_muscle_moments of the point paths (their muscle_moment_arm rows, every coordinate), a lane per path: the
+// generalized forces of a unit tension. Per body, J^T F for its dofs: the sites' forces and their moments about its
+// origin, over the path's sites on its subtree (operators.multiply_by_jacobian_transpose shifts the bodies' forces up
+// the tree), then N^-T (forces.ufrc_to_qfrc); plus the moving points' forces (copy_ufrc_into_moment_arm), and coupled
+// on the coordinate couplers (constraints.couple_moment_arms)
 __device__ inline void pt_moment_arms(const MusArgs& a, int w, int lane, const MusShared& s, PtShared& pt,
                                       PtObsShared& o) {
-    pt_site_forces<true>(a, w, lane, s, pt, o.pos);
-    constexpr int NW = (mmodel::NB + 31) / 32, NDSLOT = mmodel::NV > 0 ? (mmodel::NV + 31) / 32 : 1;
-    spatial_vector H[NDSLOT];  // the lane's dofs lane + 32 j: their Jacobians, bodies and bodies' origins
-    int body[NDSLOT];
-    vec3 origin[NDSLOT];
-#pragma unroll
-    for (int j = 0; j < NDSLOT; ++j) {
-        const int d = lane + 32 * j;
-        body[j] = d < mmodel::NV ? mmodel::DOF_BODY[d] : 0;
-        if (d < mmodel::NV) {
-            H[j] = a.mob_H[w * mmodel::NV + d];
-            origin[j] = wp::transform_get_translation(a.mob_X_GB[w * mmodel::NB + body[j]]);
-        }
-    }
+    pt_unit_forces(a, w, lane, s, pt, o.pos);
     __syncwarp();
-#pragma unroll 1
-    for (int p = 0; p < mmodel::NPT; ++p) {
+    for (int p = lane; p < mmodel::NPT; p += 32) {
         const int k0 = mmodel::PT_LOC0[p], n = mmodel::PT_NUM[p];
-#pragma unroll
-        for (int j = 0; j < NDSLOT; ++j) {
-            const int d = lane + 32 * j;
-            if (d >= mmodel::NV) continue;
-            const unsigned bit = 1u << (body[j] % 32);
+        float* arm = a.muscle_moment_arm + (w * mmodel::NM + mmodel::PT_MUSCLE[p]) * mmodel::NQ;
+        for (int b = 0; b < mmodel::NB; ++b) {
+            const int ndof = mmodel::NDOF[b], dadr = mmodel::DADR[b];
+            if (ndof == 0) continue;
             vec3 trq, frc;
-            for (int k = k0; k < k0 + n; ++k) {
-                if (!(mmodel::ANC[mmodel::SITE_BODY[k] * NW + body[j] / 32] & bit)) continue;
-                const vec3 f = pt.frc[k];
-                trq = wp::add(trq, wp::cross(wp::sub(o.pos[k], origin[j]), f));
-                frc = wp::add(frc, f);
-            }
-            o.ufrc[d] = wp::dot(wp::spatial_top(H[j]), trq) + wp::dot(wp::spatial_bottom(H[j]), frc);
-        }
-        __syncwarp();
-        for (int b = lane; b < mmodel::NB; b += 32)
-            multiply_by_N_inv_transpose(mmodel::TYPE[b], mmodel::NDOF[b], s.qpos + mmodel::QADR[b],
-                                        o.ufrc + mmodel::DADR[b], o.qfrc + mmodel::QADR[b]);
-        __syncwarp();
-        if ((mmodel::NMOV > 0 || mmodel::NCPL > 0) && lane == 0) {
-            if constexpr (mmodel::NMOV > 0) {
-                for (int k = k0; k < k0 + n; ++k) {
-                    const int t = mmodel::SITE_MOV[k];
-                    if (t >= 0)
-                        for (int i = 0; i < 3; ++i) o.qfrc[mmodel::MOV_Q[3 * t + i]] += pt.mov[3 * t + i];
+            const unsigned sites = mmodel::SUBTREE[p * mmodel::NB + b];
+            if (sites) {
+                const vec3 origin = wp::transform_get_translation(pt.X_GB[b]);
+                for (unsigned left = sites; left; left &= left - 1) {
+                    const int k = k0 + __ffs(left) - 1;
+                    const vec3 f = pt.frc[k];
+                    trq = wp::add(trq, wp::cross(wp::sub(o.pos[k], origin), f));
+                    frc = wp::add(frc, f);
                 }
             }
-            // About an independent coordinate, its dependents move along at their slopes; about a dependent one, the
-            // independent's per unit of its motion (kept at a zero slope)
+            float uf[6];
+#pragma unroll
+            for (int i = 0; i < 6; ++i) {
+                uf[i] = 0.0f;
+                if (sites && i < ndof) {
+                    const spatial_vector H = a.mob_H[w * mmodel::NV + dadr + i];
+                    uf[i] = wp::dot(wp::spatial_top(H), trq) + wp::dot(wp::spatial_bottom(H), frc);
+                }
+            }
+            multiply_by_N_inv_transpose(mmodel::TYPE[b], ndof, s.qpos + mmodel::QADR[b], uf, arm + mmodel::QADR[b]);
+        }
+        if constexpr (mmodel::NMOV > 0) {
+            for (int k = k0; k < k0 + n; ++k) {
+                const int t = mmodel::SITE_MOV[k];
+                if (t >= 0)
+                    for (int i = 0; i < 3; ++i) arm[mmodel::MOV_Q[3 * t + i]] += pt.mov[3 * t + i];
+            }
+        }
+        // About an independent coordinate, its dependents move along at their slopes; about a dependent one, the
+        // independent's per unit of its motion (kept at a zero slope)
+        if constexpr (mmodel::NCPL > 0) {
             const vec3* fn = a.cst_fn_output + w * mmodel::NFN + mmodel::NFN - mmodel::NCPL;
             auto slope = [&](int k) { return a.coupler_scale[k] * fn[k][1]; };
+            for (int k = 0; k < mmodel::NCPL; ++k) arm[mmodel::CPL_INDEP_Q[k]] += slope(k) * arm[mmodel::CPL_DEP_Q[k]];
             for (int k = 0; k < mmodel::NCPL; ++k)
-                o.qfrc[mmodel::CPL_INDEP_Q[k]] += slope(k) * o.qfrc[mmodel::CPL_DEP_Q[k]];
-            for (int k = 0; k < mmodel::NCPL; ++k)
-                if (fabsf(slope(k)) > 1.0e-6f) o.qfrc[mmodel::CPL_DEP_Q[k]] = o.qfrc[mmodel::CPL_INDEP_Q[k]] / slope(k);
+                if (fabsf(slope(k)) > 1.0e-6f) arm[mmodel::CPL_DEP_Q[k]] = arm[mmodel::CPL_INDEP_Q[k]] / slope(k);
         }
-        __syncwarp();
-        float* arm = a.muscle_moment_arm + (w * mmodel::NM + mmodel::PT_MUSCLE[p]) * mmodel::NQ;
-        for (int q = lane; q < mmodel::NQ; q += 32) arm[q] = o.qfrc[q];
-        __syncwarp();
     }
 }
 

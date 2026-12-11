@@ -96,6 +96,14 @@ __device__ inline void copy_out(const T* __restrict__ src, T* __restrict__ dst, 
         if (t % W != skip) d[t] = s[t];
 }
 
+// Copies n consecutive structs from global to shared memory word by word, the warp's lanes over the words
+template <typename T> __device__ inline void copy_in(const T* __restrict__ src, T* __restrict__ dst, int n, int lane) {
+    static_assert(sizeof(T) % 4 == 0, "word copy");
+    const uint32_t* s = reinterpret_cast<const uint32_t*>(src);
+    uint32_t* d = reinterpret_cast<uint32_t*>(dst);
+    for (int t = lane; t < n * int(sizeof(T) / 4); t += 32) d[t] = s[t];
+}
+
 // Stores one function-path muscle's path quantities (_compute_path_kernel's outputs; the length and velocity reach
 // global memory from the contraction loop, with DYN). fn: the muscle's column of its group's table (rows of stride n:
 // its id, then its coordinates, then its force entries' positions). The moment arms reach global memory only with OBS
@@ -198,7 +206,7 @@ __device__ inline void muscles_world(const MusArgs& a, int w, int lane, MusShare
 
     // The point paths' forces on their sites, then on the bodies (body_F_muscle) and the moving points' coordinates
     if constexpr (DYN && mmodel::NPT > 0) {
-        pt_site_forces<false>(a, w, lane, s, pt, nullptr);
+        pt_site_forces(a, w, lane, s, pt);
         __syncwarp();
         pt_body_forces(a, w, lane, pt);
     }
@@ -244,6 +252,9 @@ template <bool DYN, bool OBS> __device__ inline void muscles_kernel(const MusArg
     const int w0 = blockIdx.x * mmodel::WPB, w = w0 + warp;
     MusShared* sh = reinterpret_cast<MusShared*>(storage);
     MusShared& s = sh[warp];
+    // (without point paths or OBS, never dereferenced)
+    PtShared* pt = reinterpret_cast<PtShared*>(storage + sizeof(MusShared) * mmodel::WPB) + warp;
+    MusObsShared* info = reinterpret_cast<MusObsShared*>(storage + (sizeof(MusShared) + PT) * mmodel::WPB) + warp;
 
     const bool active = w < nworld && !a.integration_done[w];  // uniform per warp
     if (lane == 0) s.active = active;
@@ -252,16 +263,18 @@ template <bool DYN, bool OBS> __device__ inline void muscles_kernel(const MusArg
             s.qpos[q] = a.qpos[w * mmodel::NQ + q];
             s.qdot[q] = a.qdot[w * mmodel::NQ + q];
         }
+        if constexpr (mmodel::NPT > 0) {
+            copy_in(a.mob_X_GB + w * mmodel::NB, pt->X_GB, mmodel::NB, lane);
+            copy_in(a.body_V_GB + w * mmodel::NB, pt->V_GB, mmodel::NB, lane);
+            __syncwarp();
+        }
     }
     __syncthreads();
     fn_paths<OBS>(a, w0, warp, lane, sh);
     if constexpr (mmodel::NPT > 0)
-        if (active) pt_paths(a, w, lane, s);
+        if (active) pt_paths(a, w, lane, s, *pt);
     __syncthreads();
     if (!active) return;
-    // (without point paths or OBS, never dereferenced)
-    PtShared* pt = reinterpret_cast<PtShared*>(storage + sizeof(MusShared) * mmodel::WPB) + warp;
-    MusObsShared* info = reinterpret_cast<MusObsShared*>(storage + (sizeof(MusShared) + PT) * mmodel::WPB) + warp;
     muscles_world<DYN, OBS>(a, w, lane, s, *reinterpret_cast<MusInfoShared*>(info), *pt,
                             *reinterpret_cast<PtObsShared*>(info));
 }

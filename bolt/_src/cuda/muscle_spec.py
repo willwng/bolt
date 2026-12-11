@@ -42,12 +42,17 @@ class PointPathSpec:
     site_mov: tuple = ()  # per local site: a moving point's index, else -1
     mov_fn: tuple = ()  # per moving point: its three location functions
     mov_q: tuple = ()  # per moving point: their coordinates (qpos addresses)
-    body_adr: tuple = ()  # nbody + 1 offsets into body_sites
-    body_sites: tuple = ()  # the local sites by body, in site order
+    # The local sites by body, in site order, in chunks of at most chunk_size sites of one body (the bodies' forces sum
+    # each chunk on a lane, then each body's chunks)
+    body_sites: tuple = ()
+    chunk_size: int = 0
+    chunk_adr: tuple = ()  # nchunk + 1 offsets into body_sites
+    chunk_body: tuple = ()  # per chunk: its body
+    body_chunk_adr: tuple = ()  # nbody + 1 offsets into the chunks
     qm_adr: tuple = ()  # nq + 1 offsets into qm_entry
     qm_entry: tuple = ()  # the moving points' generalized force entries (3 moving point + axis) by coordinate
-    # The moment arms' tree: per body its mobilizer and its ancestors (anc: nbody rows of (nbody + 31) / 32 words, bit
-    # j % 32 of body b's word j / 32 set when j is b or one of its ancestors), per dof its body
+    # The moment arms' tree: per body its mobilizer, and per path and body (subtree: a row of nbody per path) the path's
+    # sites on the body's subtree, bit i for its i-th site
     nbody: int = 0
     nv: int = 0
     nfunctions: int = 0
@@ -55,8 +60,7 @@ class PointPathSpec:
     qadr: tuple = ()
     dadr: tuple = ()
     ndof: tuple = ()
-    dof_body: tuple = ()
-    anc: tuple = ()
+    subtree: tuple = ()
     # The coordinate couplers the moment arms are coupled on (their functions: the last ones)
     coupler_indep_qpos: tuple = ()
     coupler_dep_qpos: tuple = ()
@@ -94,6 +98,8 @@ def check_supported(m, d) -> list[str]:
         out.append(f"activation {m.opt.activation_type}")
     if m.muscle_wrap_group.size:
         out.append("wrapping muscle paths (Scholz2015GeometryPath)")
+    if m.muscle_pt_group.size and m.muscle_pts_num.numpy()[m.muscle_pt_group.numpy()].max() > 32:
+        out.append("point paths of more than 32 points")
     moving = m.site_moving_qposadr.numpy()[_point_path_sites(m)]
     if ((moving[:, :1] >= 0) & (moving < 0)).any():  # (point_path.apply_moving_site_force needs all three)
         out.append("moving path points without a coordinate for each location function")
@@ -129,7 +135,7 @@ def spec_from_model(m, d) -> MuscleSpec:
     pt = point_path_spec(m) if m.muscle_pt_group.size else PointPathSpec()
     wpb = WORLDS_PER_BLOCK
     if pt.muscles:
-        wpb = max(1, min(wpb, SHARED_BUDGET // _shared_bytes(nm, m.nq, m.nv, len(entries), pt)))
+        wpb = max(1, min(wpb, SHARED_BUDGET // _shared_bytes(nm, m.nq, len(entries), pt)))
     return MuscleSpec(
         nmuscle=nm, nq=m.nq,
         activation_dgf=m.opt.activation_type == ActivationType.DGF,
@@ -145,14 +151,14 @@ def spec_from_model(m, d) -> MuscleSpec:
     )
 
 
-def _shared_bytes(nm: int, nq: int, nv: int, nfne: int, pt: PointPathSpec) -> int:
+def _shared_bytes(nm: int, nq: int, nfne: int, pt: PointPathSpec) -> int:
     """
     An upper bound of a world's shared memory in the observation variants of bolt::muscles_kernel
     (include/muscle_kernel.cuh): MusShared, PtShared, and the larger of MusInfoShared and PtObsShared, in bytes
     """
-    nps, nmov = max(len(pt.site_body), 1), max(len(pt.mov_fn) // 3, 1)
-    return (16 + 8 * nq + 12 * nm + 4 * max(nfne, 1)) + (12 * nps + 12 * nmov) + \
-        max(32 * (52 + 32 + 28), 12 * nps + 4 * (nv + nq)) + 16
+    nps, nmov, nchunk = max(len(pt.site_body), 1), max(len(pt.mov_fn) // 3, 1), max(len(pt.chunk_body), 1)
+    return (16 + 8 * nq + 12 * nm + 4 * max(nfne, 1)) + (52 * pt.nbody + 12 * nps + 12 * nmov + 24 * nchunk) + \
+        max(32 * (52 + 32 + 28), 12 * nps) + 16
 
 
 def point_path_spec(m) -> PointPathSpec:
@@ -173,37 +179,47 @@ def point_path_spec(m) -> PointPathSpec:
             mov_q += [int(x) for x in mov_q_all[s]]
     site_body = [int(body_all[s]) for s in sites]
     body_sites = sorted(range(len(sites)), key=lambda k: (site_body[k], sites[k]))
+    per_body = [site_body.count(b) for b in range(m.nbody)]
+    chunk_size = _chunk_size(per_body)
+    chunks = [(b, min(chunk_size, n - i)) for b, n in enumerate(per_body) for i in range(0, n, chunk_size)]
     qm_entry = sorted(range(len(mov_q)), key=lambda e: (mov_q[e], e))
 
     parent = m.body_parentid.numpy()
-    nw = (m.nbody + 31) // 32
-    anc = []
+    ancestors = []  # per body: itself and its ancestors
     for b in range(m.nbody):
-        words = [0] * nw
-        j = b
-        while True:
-            words[j // 32] |= 1 << (j % 32)
-            if j == 0 or parent[j] == j:
-                break
-            j = int(parent[j])
-        anc += words
+        chain = [b]
+        while chain[-1] != 0 and parent[chain[-1]] != chain[-1]:
+            chain.append(int(parent[chain[-1]]))
+        ancestors.append(set(chain))
     dadr, ndof = m.mob_dofadr.numpy(), m.mob_dofnum.numpy()
-    dof_body = [b for b in range(m.nbody) for _ in range(int(ndof[b]))]
-    assert [int(dadr[b]) + i for b in range(m.nbody) for i in range(int(ndof[b]))] == list(range(m.nv))
+    subtree = [sum(1 << i for i in range(n) if b in ancestors[site_body[k0 + i]])
+               for k0, n in zip(loc0, (int(num[i]) for i in muscles)) for b in range(m.nbody)]
     return PointPathSpec(
         muscles=tuple(muscles), site0=tuple(int(adr[i]) for i in muscles), loc0=tuple(loc0),
         num=tuple(int(num[i]) for i in muscles), site_id=tuple(sites), site_body=tuple(site_body),
         site_cond=tuple(int(cond_all[s]) for s in sites), site_mov=tuple(site_mov), mov_fn=tuple(mov_fn),
-        mov_q=tuple(mov_q), body_adr=_offsets([site_body.count(b) for b in range(m.nbody)]),
-        body_sites=tuple(body_sites), qm_adr=_offsets([mov_q.count(q) for q in range(m.nq)]),
+        mov_q=tuple(mov_q), body_sites=tuple(body_sites), chunk_size=chunk_size,
+        chunk_adr=_offsets([n for _, n in chunks]), chunk_body=tuple(b for b, _ in chunks),
+        body_chunk_adr=_offsets([sum(1 for c, _ in chunks if c == b) for b in range(m.nbody)]),
+        qm_adr=_offsets([mov_q.count(q) for q in range(m.nq)]),
         qm_entry=tuple(qm_entry),
         nbody=m.nbody, nv=m.nv, nfunctions=m.nfunctions,
         mob_type=tuple(int(x) for x in m.mob_type.numpy()), qadr=tuple(int(x) for x in m.mob_qposadr.numpy()),
-        dadr=tuple(int(x) for x in dadr), ndof=tuple(int(x) for x in ndof), dof_body=tuple(dof_body),
-        anc=tuple(anc),
+        dadr=tuple(int(x) for x in dadr), ndof=tuple(int(x) for x in ndof),
+        subtree=tuple(subtree),
         coupler_indep_qpos=_ints(m.coupler_indep_qposadr, m.ncoupler),
         coupler_dep_qpos=_ints(m.coupler_dep_qposadr, m.ncoupler),
     )
+
+
+def _chunk_size(per_body: list[int]) -> int:
+    """
+    The chunk size of the bodies' sites with the shortest sums: the rounds of 32 chunks times their size, then the most
+    chunks of a body
+    """
+    def cost(c: int) -> int:
+        return -(-sum(-(-n // c) for n in per_body) // 32) * c + max(-(-n // c) for n in per_body)
+    return min(range(1, max(per_body) + 1), key=cost)
 
 
 def _offsets(counts: list[int]) -> tuple:
@@ -312,16 +328,18 @@ def _point_path_tables(spec: MuscleSpec) -> list[str]:
     p = spec.pt
     return [
         f"constexpr int NPT = {len(p.muscles)}, NPS = {len(p.site_body)}, NMOV = {len(p.mov_fn) // 3}, "
-        f"NCOND = {sum(1 for q in p.site_cond if q >= 0)};",
+        f"NCOND = {sum(1 for q in p.site_cond if q >= 0)}, NCHUNK = {len(p.chunk_body)};",
         f"constexpr int NB = {p.nbody}, NV = {p.nv}, NFN = {p.nfunctions}, NCPL = {len(p.coupler_dep_qpos)};",
         f"constexpr unsigned MOB_TYPES = {skeleton_spec.mob_types_mask(p.mob_type)}u;",
         _arr("int", "PT_MUSCLE", p.muscles), _arr("int", "PT_SITE0", p.site0), _arr("int", "PT_LOC0", p.loc0),
         _arr("int", "PT_NUM", p.num), _arr("int", "SITE_ID", p.site_id), _arr("int", "SITE_BODY", p.site_body),
         _arr("int", "SITE_COND", p.site_cond), _arr("int", "SITE_MOV", p.site_mov), _arr("int", "MOV_FN", p.mov_fn),
-        _arr("int", "MOV_Q", p.mov_q), _arr("int", "BODY_SITE_ADR", p.body_adr),
-        _arr("int", "BODY_SITES", p.body_sites), _arr("int", "QM_ADR", p.qm_adr), _arr("int", "QM_ENTRY", p.qm_entry),
+        _arr("int", "MOV_Q", p.mov_q), _arr("int", "BODY_SITES", p.body_sites),
+        _arr("int", "CHUNK_ADR", p.chunk_adr), _arr("int", "CHUNK_BODY", p.chunk_body),
+        _arr("int", "BODY_CHUNK_ADR", p.body_chunk_adr), _arr("int", "QM_ADR", p.qm_adr),
+        _arr("int", "QM_ENTRY", p.qm_entry),
         _arr("int", "TYPE", p.mob_type), _arr("int", "QADR", p.qadr), _arr("int", "DADR", p.dadr),
-        _arr("int", "NDOF", p.ndof), _arr("int", "DOF_BODY", p.dof_body), _arr("unsigned", "ANC", p.anc),
+        _arr("int", "NDOF", p.ndof), _arr("unsigned", "SUBTREE", p.subtree),
         _arr("int", "CPL_INDEP_Q", p.coupler_indep_qpos), _arr("int", "CPL_DEP_Q", p.coupler_dep_qpos),
     ]
 
