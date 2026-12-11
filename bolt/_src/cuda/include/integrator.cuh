@@ -61,7 +61,7 @@ struct IntOptions {
 };
 
 constexpr int NM = mmodel::NM, NA = fmodel::NACT, NS = fmodel::NSTL, NQ = model::NQ, NV = model::NV,
-              NZ = 2 * NM + NA;
+              NZ = 2 * NM + NA, NSLOT = model::NSLOT;
 
 // A world's integrated state (a save slot)
 struct State {
@@ -88,9 +88,10 @@ struct AttemptScratch {
 __host__ __device__ constexpr int slots(int n) { return n > 0 ? (n + 31) / 32 : 1; }
 
 // The model constants a lane needs, read once (the kernels' stores could alias them, so the compiler would read them
-// again after each): mobilizer b's on lane b < NB (no coordinates or dofs on the other lanes), and its slots' bounds
+// again after each): the mobilizers of its bodies lane + 32 k (slot k: none past NB, no coordinates or dofs), and its
+// slots' bounds
 struct LaneModel {
-    int type, qadr, dadr, nq, nu;
+    int type[NSLOT], qadr[NSLOT], dadr[NSLOT], nq[NSLOT], nu[NSLOT];
     float m_act_lo[slots(NM)], m_act_hi[slots(NM)], fiber_lo[slots(NM)], fiber_hi[slots(NM)];
     bool rigid_tendon[slots(NM)];
     float a_act_lo[slots(NA)], a_act_hi[slots(NA)], tau[slots(NA)];
@@ -99,13 +100,16 @@ struct LaneModel {
 
 __device__ inline LaneModel load_model(const IntArgs& a, int lane) {
     LaneModel lm;
-    const bool mob = lane < model::NB;
-    const int b = mob ? lane : 0;
-    lm.type = mob ? model::TYPE[b] : -1;
-    lm.qadr = model::QADR[b];
-    lm.dadr = model::DADR[b];
-    lm.nq = mob ? model::NQPOS[b] : 0;
-    lm.nu = mob ? model::NDOF[b] : 0;
+#pragma unroll
+    for (int k = 0; k < NSLOT; ++k) {
+        const bool mob = lane + 32 * k < model::NB;
+        const int b = mob ? lane + 32 * k : 0;
+        lm.type[k] = mob ? model::TYPE[b] : -1;
+        lm.qadr[k] = model::QADR[b];
+        lm.dadr[k] = model::DADR[b];
+        lm.nq[k] = mob ? model::NQPOS[b] : 0;
+        lm.nu[k] = mob ? model::NDOF[b] : 0;
+    }
 #pragma unroll
     for (int k = 0; k < slots(NM); ++k) {
         const MuscleMetadata& mm = a.muscle_metadata[lane + 32 * k < NM ? lane + 32 * k : 0];
@@ -128,20 +132,20 @@ __device__ inline LaneModel load_model(const IntArgs& a, int lane) {
     return lm;
 }
 
-// A lane's share of a world's state, in registers: its slots of the flat arrays and its mobilizer's coordinates and
+// A lane's share of a world's state, in registers: its slots of the flat arrays and its mobilizers' coordinates and
 // dofs' velocities (copies of other lanes' qvel slots)
 struct LaneState {
     float time;
     float qvel[slots(NV)], m_state[slots(NM)], m_act[slots(NM)], a_act[slots(NA)];
     vec3 stl[slots(NS)];  // the stateful contacts' (K, p0)
-    float q[7], u[6];
+    float q[NSLOT][7], u[NSLOT][6];
 };
 
-// The derivatives matching a LaneState (udot: the mobilizer's dofs' accelerations)
+// The derivatives matching a LaneState (udot: the mobilizers' dofs' accelerations)
 struct LaneDeriv {
     float qacc[slots(NV)], m_state_dot[slots(NM)], m_act_dot[slots(NM)], a_act_dot[slots(NA)];
     vec3 stl_dot[slots(NS)];  // the stateful contacts' (|p0 - p0_last|, p0)
-    float udot[6];
+    float udot[NSLOT][6];
 };
 
 // Where a world's state lives: the Data's arrays at world w, or a save slot
@@ -181,9 +185,12 @@ __device__ inline LaneState load(const StateRef& r, int lane, const LaneModel& l
     load_slots<NA>(x.a_act, r.a_act, lane);
     load_slots<NS>(x.stl, r.stl, lane);
 #pragma unroll
-    for (int i = 0; i < 7; ++i) x.q[i] = i < lm.nq ? r.qpos[lm.qadr + i] : 0.0f;
+    for (int k = 0; k < NSLOT; ++k) {
 #pragma unroll
-    for (int i = 0; i < 6; ++i) x.u[i] = i < lm.nu ? r.qvel[lm.dadr + i] : 0.0f;
+        for (int i = 0; i < 7; ++i) x.q[k][i] = i < lm.nq[k] ? r.qpos[lm.qadr[k] + i] : 0.0f;
+#pragma unroll
+        for (int i = 0; i < 6; ++i) x.u[k][i] = i < lm.nu[k] ? r.qvel[lm.dadr[k] + i] : 0.0f;
+    }
     return x;
 }
 
@@ -195,8 +202,10 @@ __device__ inline void store(const StateRef& r, int lane, const LaneModel& lm, c
     store_slots<NA>(r.a_act, x.a_act, lane);
     store_slots<NS>(r.stl, x.stl, lane);
 #pragma unroll
-    for (int i = 0; i < 7; ++i)
-        if (i < lm.nq) r.qpos[lm.qadr + i] = x.q[i];
+    for (int k = 0; k < NSLOT; ++k)
+#pragma unroll
+        for (int i = 0; i < 7; ++i)
+            if (i < lm.nq[k]) r.qpos[lm.qadr[k] + i] = x.q[k][i];
 }
 
 __device__ inline LaneDeriv load_deriv(const IntArgs& a, int w, int lane, const LaneModel& lm) {
@@ -207,7 +216,9 @@ __device__ inline LaneDeriv load_deriv(const IntArgs& a, int w, int lane, const 
     load_slots<NA>(dx.a_act_dot, a.a_act_dot + w * NA, lane);
     load_slots<NS>(dx.stl_dot, a.stl_contact_state_dot + w * NS, lane);
 #pragma unroll
-    for (int i = 0; i < 6; ++i) dx.udot[i] = i < lm.nu ? a.qacc[w * NV + lm.dadr + i] : 0.0f;
+    for (int k = 0; k < NSLOT; ++k)
+#pragma unroll
+        for (int i = 0; i < 6; ++i) dx.udot[k][i] = i < lm.nu[k] ? a.qacc[w * NV + lm.dadr[k] + i] : 0.0f;
     return dx;
 }
 
@@ -262,44 +273,50 @@ __device__ inline LaneState advanced(const LaneModel& lm, const LaneState& x, co
 #pragma unroll
     for (int k = 0; k < slots(NV); ++k) y.qvel[k] = x.qvel[k] + dx.qacc[k] * h;
 #pragma unroll
-    for (int i = 0; i < 6; ++i) y.u[i] = x.u[i] + dx.udot[i] * h;
-    if (lm.type == MOB_FREE || lm.type == MOB_BALL) {
-        const float* q = x.q;
-        wp::vec4 dq = quaternion_N_mul(quat(q[0], q[1], q[2], q[3]), vec3(y.u[0], y.u[1], y.u[2]));
-        quat n = wp::normalize(quat(q[0] + h * dq[0], q[1] + h * dq[1], q[2] + h * dq[2], q[3] + h * dq[3]));
-        if (lm.type == MOB_FREE) {
-            vec3 p = wp::add(vec3(q[4], q[5], q[6]), wp::mul(h, vec3(y.u[3], y.u[4], y.u[5])));
-            y.q[4] = p[0];
-            y.q[5] = p[1];
-            y.q[6] = p[2];
+    for (int k = 0; k < NSLOT; ++k) {
+        const float* q = x.q[k];
+        float *yq = y.q[k], *yu = y.u[k];
+#pragma unroll
+        for (int i = 0; i < 6; ++i) yu[i] = x.u[k][i] + dx.udot[k][i] * h;
+        if (lm.type[k] == MOB_FREE || lm.type[k] == MOB_BALL) {
+            wp::vec4 dq = quaternion_N_mul(quat(q[0], q[1], q[2], q[3]), vec3(yu[0], yu[1], yu[2]));
+            quat n = wp::normalize(quat(q[0] + h * dq[0], q[1] + h * dq[1], q[2] + h * dq[2], q[3] + h * dq[3]));
+            if (lm.type[k] == MOB_FREE) {
+                vec3 p = wp::add(vec3(q[4], q[5], q[6]), wp::mul(h, vec3(yu[3], yu[4], yu[5])));
+                yq[4] = p[0];
+                yq[5] = p[1];
+                yq[6] = p[2];
+            }
+            yq[0] = n.x;
+            yq[1] = n.y;
+            yq[2] = n.z;
+            yq[3] = n.w;
+        } else if (has_mob(model::MOB_TYPES, MOB_ELLIPSOID) && lm.type[k] == MOB_ELLIPSOID) {
+            const vec3 dq = ellipsoid_N(q, vec3(yu[0], yu[1], yu[2]));
+#pragma unroll
+            for (int i = 0; i < 3; ++i) yq[i] = q[i] + h * dq[i];
+        } else {
+#pragma unroll
+            for (int i = 0; i < 6; ++i)
+                if (i < lm.nu[k]) yq[i] = q[i] + h * yu[i];
         }
-        y.q[0] = n.x;
-        y.q[1] = n.y;
-        y.q[2] = n.z;
-        y.q[3] = n.w;
-    } else if (has_mob(model::MOB_TYPES, MOB_ELLIPSOID) && lm.type == MOB_ELLIPSOID) {
-        const vec3 dq = ellipsoid_N(x.q, vec3(y.u[0], y.u[1], y.u[2]));
-#pragma unroll
-        for (int i = 0; i < 3; ++i) y.q[i] = x.q[i] + h * dq[i];
-    } else {
-#pragma unroll
-        for (int i = 0; i < 6; ++i)
-            if (i < lm.nu) y.q[i] = x.q[i] + h * y.u[i];
     }
     y.time = x.time + h;
     return y;
 }
 
-// The error norm's weights (m.opt.qvel_weights, z_weights) of a lane's slots and its mobilizer's dofs
+// The error norm's weights (m.opt.qvel_weights, z_weights) of a lane's slots and its mobilizers' dofs
 struct LaneWeights {
-    float dof[6];
+    float dof[NSLOT][6];
     float qvel[slots(NV)], m_state[slots(NM)], m_act[slots(NM)], a_act[slots(NA)];
 };
 
 __device__ inline LaneWeights load_weights(const IntArgs& a, int lane, const LaneModel& lm) {
     LaneWeights wt;
 #pragma unroll
-    for (int i = 0; i < 6; ++i) wt.dof[i] = i < lm.nu ? a.qvel_weights[lm.dadr + i] : 0.0f;
+    for (int k = 0; k < NSLOT; ++k)
+#pragma unroll
+        for (int i = 0; i < 6; ++i) wt.dof[k][i] = i < lm.nu[k] ? a.qvel_weights[lm.dadr[k] + i] : 0.0f;
     load_slots<NV>(wt.qvel, a.qvel_weights, lane);
     load_slots<NM>(wt.m_state, a.z_weights, lane);
     load_slots<NM>(wt.m_act, a.z_weights + NM, lane);
@@ -315,31 +332,33 @@ __device__ inline float state_error(int lane, const LaneModel& lm, const LaneWei
                                    const LaneState& y1, const LaneState& y0) {
     float eq = 0.0f, ev = 0.0f, ez = 0.0f;
     auto acc = [&](float& e, float v) { e = INF ? max_err(e, fabsf(v)) : e + v * v; };
-    if (lane < model::NB) {  // per mobilizer: N (W (N^-1 dq)), N and N^-1 at x's qpos
-        const int type = lm.type, ndof = lm.nu;
-        const float* q = x.q;
+#pragma unroll
+    for (int k = 0; k < NSLOT; ++k) {  // per mobilizer: N (W (N^-1 dq)), N and N^-1 at x's qpos
+        if (lane + 32 * k >= model::NB) continue;
+        const int type = lm.type[k], ndof = lm.nu[k];
+        const float *q = x.q[k], *w = wt.dof[k];
         float dq[7];
 #pragma unroll
-        for (int i = 0; i < 7; ++i) dq[i] = q[i] - y1.q[i];
+        for (int i = 0; i < 7; ++i) dq[i] = q[i] - y1.q[k][i];
         if (type == MOB_FREE || type == MOB_BALL) {
             // calc_unnormalized_quaternion_N_inv (e = 2 q), then the weights, then N
             float e0 = 2.0f * q[3], e1 = 2.0f * q[0], e2 = 2.0f * q[1], e3 = 2.0f * q[2];
             float u0 = e0 * dq[0] - e3 * dq[1] + e2 * dq[2] - e1 * dq[3];
             float u1 = e3 * dq[0] + e0 * dq[1] - e1 * dq[2] - e2 * dq[3];
             float u2 = -e2 * dq[0] + e1 * dq[1] + e0 * dq[2] - e3 * dq[3];
-            vec3 uw(u0 * wt.dof[0], u1 * wt.dof[1], u2 * wt.dof[2]);
+            vec3 uw(u0 * w[0], u1 * w[1], u2 * w[2]);
             wp::vec4 qd = quaternion_N_mul(quat(q[0], q[1], q[2], q[3]), uw);
             for (int i = 0; i < 4; ++i) acc(eq, qd[i]);
             if (type == MOB_FREE)
-                for (int i = 0; i < 3; ++i) acc(eq, dq[4 + i] * wt.dof[3 + i]);
+                for (int i = 0; i < 3; ++i) acc(eq, dq[4 + i] * w[3 + i]);
         } else if (has_mob(model::MOB_TYPES, MOB_ELLIPSOID) && type == MOB_ELLIPSOID) {
             const vec3 u = ellipsoid_N_inv(q, vec3(dq[0], dq[1], dq[2]));
-            const vec3 qd = ellipsoid_N(q, vec3(u[0] * wt.dof[0], u[1] * wt.dof[1], u[2] * wt.dof[2]));
+            const vec3 qd = ellipsoid_N(q, vec3(u[0] * w[0], u[1] * w[1], u[2] * w[2]));
             for (int i = 0; i < 3; ++i) acc(eq, qd[i]);
         } else {
 #pragma unroll
             for (int i = 0; i < 6; ++i)
-                if (i < ndof) acc(eq, dq[i] * wt.dof[i]);
+                if (i < ndof) acc(eq, dq[i] * w[i]);
         }
     }
 #pragma unroll

@@ -127,6 +127,7 @@ def generate_source(spec: ForceSpec) -> str:
         f"WPB = {s.worlds_per_block};",
         f"constexpr bool IMPLICIT_FRICTION_DAMPING = {'true' if s.implicit_friction_damping else 'false'};",
         f"constexpr unsigned MOB_TYPES = {skeleton_spec.mob_types_mask(s.mob_type)}u;",
+        f"constexpr int NSLOT = {skeleton_spec.nslots(s.nbody)};",
         _arr("TYPE", s.mob_type), _arr("QADR", s.qadr), _arr("DADR", s.dadr), _arr("NDOF", s.ndof),
         _arr("GEOM_BODY", s.geom_body), _arr("GEOM_TYPE", s.geom_type),
         _arr("PAIR_G1", s.pair_g1), _arr("PAIR_G2", s.pair_g2), _arr("STL_BODY", s.stl_body),

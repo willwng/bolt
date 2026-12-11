@@ -193,7 +193,8 @@ __device__ inline void multiply_by_N_transpose(int type, int ndof, const float* 
 // flags: FRC_EXPLICIT_GRAVITY | FRC_LINEAR_STOP (m.opt)
 constexpr int FRC_EXPLICIT_GRAVITY = 1, FRC_LINEAR_STOP = 2;
 
-// One world's forces (the lanes over pairs, bodies, dofs, limits and actuators), with the world's shared memory s
+// One world's forces (the lanes over pairs, bodies (lane + 32 j), dofs, limits and actuators), with the world's
+// shared memory s
 __device__ inline void forces_world(const FrcArgs& a, int w, int lane, FrcShared& s, vec3 gravity, int flags) {
     const transform* X_GB = a.mob_X_GB + w * fmodel::NB;
     const spatial_vector* V_GB = a.body_V_GB + w * fmodel::NB;
@@ -207,8 +208,10 @@ __device__ inline void forces_world(const FrcArgs& a, int w, int lane, FrcShared
     // mobilizer's dofs)
     for (int i = lane; i < fmodel::NV; i += 32) s.spring[i] = 0.0f;
     __syncwarp();
-    const int b = lane;
-    if (b < fmodel::NB) {
+#pragma unroll
+    for (int j = 0; j < fmodel::NSLOT; ++j) {  // the lane's bodies lane + 32 j
+        const int b = lane + 32 * j;
+        if (b >= fmodel::NB) continue;
         const int type = fmodel::TYPE[b], qadr = fmodel::QADR[b], dadr = fmodel::DADR[b], ndof = fmodel::NDOF[b];
         const float* q = a.qpos + w * fmodel::NQ;
         if (type != MOB_FREE && type != MOB_BALL)  // forces._spring_jnt_passive
@@ -265,10 +268,11 @@ __device__ inline void forces_world(const FrcArgs& a, int w, int lane, FrcShared
 
     // Candidate pairs, 32 at a time (sorted by type pair, so a round's lanes mostly run the same collision): their
     // contacts and Hunt-Crossley forces, each pushing contact's forces on its two bodies computed by its lane, then
-    // broadcast to the bodies' lanes (lane = body) and added in pair order: deterministic sums, without atomics. With
-    // implicit friction damping, the ground contacts' damping matrices the same way, to the moving body's lane
-    spatial_vector contact;
-    ContactDamping damping;
+    // broadcast to the bodies' lanes (body b on lane b % 32, in its slot b / 32) and added in pair order: deterministic
+    // sums, without atomics. With implicit friction damping, the ground contacts' damping matrices the same way, to the
+    // moving body's lane
+    spatial_vector contact[fmodel::NSLOT];
+    ContactDamping damping[fmodel::NSLOT];
     for (int base = 0; base < fmodel::NPAIR; base += 32) {
         const int p = base + lane;
         int n = 0, b1 = 0, b2 = 0;
@@ -304,14 +308,19 @@ __device__ inline void forces_world(const FrcArgs& a, int w, int lane, FrcShared
                 const int src_b1 = __shfl_sync(0xffffffffu, b1, src), src_b2 = __shfl_sync(0xffffffffu, b2, src);
                 const spatial_vector src_F1 = shfl(F1, src);
                 const spatial_vector src_F2(shfl(wp::spatial_top(F2), src), wp::neg(wp::spatial_bottom(src_F1)));
-                if (b == src_b1) contact = wp::add(contact, src_F1);
-                if (b == src_b2) contact = wp::add(contact, src_F2);
+#pragma unroll
+                for (int j = 0; j < fmodel::NSLOT; ++j) {
+                    if (lane + 32 * j == src_b1) contact[j] = wp::add(contact[j], src_F1);
+                    if (lane + 32 * j == src_b2) contact[j] = wp::add(contact[j], src_F2);
+                }
                 if constexpr (fmodel::IMPLICIT_FRICTION_DAMPING) {
                     const int src_moving = __shfl_sync(0xffffffffu, moving, src);
                     if (src_moving >= 0) {  // (uniform)
                         const vec3 src_r = shfl(r, src);
                         const mat33 src_C = shfl(C, src);
-                        if (b == src_moving) add_point_damper(damping, src_r, src_C);
+#pragma unroll
+                        for (int j = 0; j < fmodel::NSLOT; ++j)
+                            if (lane + 32 * j == src_moving) add_point_damper(damping[j], src_r, src_C);
                     }
                 }
             }
@@ -337,13 +346,18 @@ __device__ inline void forces_world(const FrcArgs& a, int w, int lane, FrcShared
                 const int src = __ffs(mask) - 1;
                 const int src_body = __shfl_sync(0xffffffffu, body, src);
                 const spatial_vector src_F = shfl(F, src);
-                if (b == src_body) contact = wp::add(contact, src_F);
+#pragma unroll
+                for (int j = 0; j < fmodel::NSLOT; ++j)
+                    if (lane + 32 * j == src_body) contact[j] = wp::add(contact[j], src_F);
             }
         }
     }
 
     // Body forces: gravity + contact + muscle + applied (forces._body_frc_accumulate)
-    if (b < fmodel::NB) {
+#pragma unroll
+    for (int j = 0; j < fmodel::NSLOT; ++j) {
+        const int b = lane + 32 * j;
+        if (b >= fmodel::NB) continue;
         const int i = w * fmodel::NB + b;
         spatial_vector grav;
         if (flags & FRC_EXPLICIT_GRAVITY) {  // forces._gravity (math.apply_force_to_body_point)
@@ -355,9 +369,9 @@ __device__ inline void forces_world(const FrcArgs& a, int w, int lane, FrcShared
             grav = spatial_vector();
             a.body_F_gravity[i] = grav;
         }
-        a.body_F_contact[i] = contact;
-        if constexpr (fmodel::IMPLICIT_FRICTION_DAMPING) a.body_C_contact[i] = damping_matrix(damping);
-        a.body_F[i] = wp::add(wp::add(wp::add(grav, contact), a.body_F_muscle[i]), a.body_F_applied[i]);
+        a.body_F_contact[i] = contact[j];
+        if constexpr (fmodel::IMPLICIT_FRICTION_DAMPING) a.body_C_contact[i] = damping_matrix(damping[j]);
+        a.body_F[i] = wp::add(wp::add(wp::add(grav, contact[j]), a.body_F_muscle[i]), a.body_F_applied[i]);
     }
 }
 

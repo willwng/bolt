@@ -16,9 +16,9 @@ import numpy as np
 
 from bolt.types import MobilizerType
 
-MAX_BODIES = 32  # one lane per body
 SUPPORTED_DOFNUM = (0, 1, 2, 3, 4, 6)
-WORLDS_PER_BLOCK = 4
+WORLDS_PER_BLOCK = 4  # at most: fewer when a world's shared memory (_shared_bytes) would exceed SHARED_BUDGET
+SHARED_BUDGET = 40 * 1024  # bytes of shared memory per block (the kernels static_assert the 48 KiB limit)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -55,7 +55,7 @@ class SkeletonSpec:
     coupler_indep_dof: tuple
     coupler_dep_qpos: tuple
     coupler_dep_dof: tuple
-    worlds_per_block: int = WORLDS_PER_BLOCK
+    worlds_per_block: int
 
     def key(self) -> str:
         return hashlib.sha256(repr(self).encode()).hexdigest()[:16]
@@ -70,8 +70,6 @@ def check_supported(m, d) -> list[str]:
     out = []
     if not d.qpos.device.is_cuda:
         out.append("CPU device")
-    if m.nbody > MAX_BODIES:
-        out.append(f"{m.nbody} bodies (at most {MAX_BODIES})")
     bad = sorted(set(m.mob_dofnum.numpy().tolist()) - set(SUPPORTED_DOFNUM))
     if bad:
         out.append(f"mobilizers with {bad} dofs")
@@ -80,6 +78,13 @@ def check_supported(m, d) -> list[str]:
     if not np.array_equal(ids, np.arange(m.nbody)):
         out.append("bodies not numbered level by level")
     return out
+
+
+def _shared_bytes(nb: int, nv: int, ncst: int, ncpl: int) -> int:
+    """ The larger of a world's bolt::KinShared and DynShared (include/skeleton.cuh), in bytes """
+    kin = 52 * nb + 48 * max(nv, 1) + max(72 * ncst, 64 * nb)
+    dyn = 80 * nv + 48 * nb + max(108 * nb, max(ncpl, 1) * (24 * nb + 4 * nv + 8))
+    return max(kin, dyn)
 
 
 def spec_from_model(m, d) -> SkeletonSpec:
@@ -129,11 +134,18 @@ def spec_from_model(m, d) -> SkeletonSpec:
         coupler_indep_dof=_ints(m.coupler_indep_dofadr, m.ncoupler),
         coupler_dep_qpos=_ints(m.coupler_dep_qposadr, m.ncoupler),
         coupler_dep_dof=_ints(m.coupler_dep_dofadr, m.ncoupler),
+        worlds_per_block=max(1, min(WORLDS_PER_BLOCK,
+                                    SHARED_BUDGET // _shared_bytes(nb, m.nv, m.njnts_cst, m.ncoupler))),
     )
 
 
 def _ints(a, n: int) -> tuple:
     return tuple(int(x) for x in a.numpy()) if n else ()
+
+
+def nslots(nbody: int) -> int:
+    """ The bodies per lane of the warp-per-world kernels (the generated NSLOT) """
+    return (nbody + 31) // 32
 
 
 def mob_types_mask(mob_type) -> int:
@@ -163,6 +175,7 @@ def generate_source(spec: SkeletonSpec) -> str:
         "#include \"builtin.h\"",
         "namespace model {",
         f"constexpr int NB = {s.nbody}, NQ = {s.nq}, NV = {s.nv}, NLEV = {len(s.lev_off) - 1};",
+        f"constexpr int NSLOT = {nslots(s.nbody)};  // the bodies per lane: lane l's are l + 32 k, k < NSLOT",
         f"constexpr int NFN = {s.nfunctions}, NCST = {s.ncst}, NSCR = {s.nscratch}, WPB = {s.worlds_per_block};",
         f"constexpr unsigned MOB_TYPES = {mob_types_mask(s.mob_type)}u;  // a bit per mobilizer type (bolt::has_mob)",
         f"constexpr int NLINFN = {s.nlinearfn}, NCONSTFN = {s.nconstfn}, NPOLYFN = {s.npolyfn}, "

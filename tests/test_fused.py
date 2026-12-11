@@ -21,8 +21,8 @@ from bolt._src.kinematics import custom_joints
 from bolt._src.pipeline import forward
 from bolt._src.pipeline import step as step_mod
 from bolt.types import MobilizerType
-from models import FN_PATH_FILE, FN_PATH_MODEL, STANDING_PELVIS_HEIGHT, coupled_model, joint_types_model, model_path, \
-    stateful_contact_model
+from models import FN_PATH_FILE, FN_PATH_MODEL, STANDING_PELVIS_HEIGHT, coupled_model, extra_bodies_model, \
+    joint_types_model, model_path, stateful_contact_model
 
 N_WORLDS = 16
 # Relative to each field's largest magnitude. The fused kernels sum in other orders than the reference's atomics, and
@@ -147,6 +147,23 @@ def stateful_contacts_path(tmp_path_factory) -> str:
 
 
 @pytest.fixture(scope="module")
+def extra_bodies_path(tmp_path_factory) -> str:
+    """ FN_PATH_MODEL with more than 32 bodies, its feet past body 32 (extra_bodies_model) """
+    return extra_bodies_model(str(tmp_path_factory.mktemp("extra_bodies")))
+
+
+@pytest.fixture(scope="module")
+def extra_bodies_couplers_path(tmp_path_factory, couplers_path) -> str:
+    """ The model with couplers (coupled_model) and more than 32 bodies """
+    return extra_bodies_model(str(tmp_path_factory.mktemp("extra_bodies_couplers")), base=couplers_path)
+
+
+def _check_extra_bodies(m):
+    """ More bodies than lanes, with contacts on bodies past the first 32 (a lane's second slot) """
+    assert m.nbody > 32 and (m.geom_bodyid.numpy() >= 32).any()
+
+
+@pytest.fixture(scope="module")
 def joint_types_path(tmp_path_factory) -> str:
     """ FN_PATH_MODEL with gimbal, ellipsoid and universal joints (joint_types_model) """
     return joint_types_model(str(tmp_path_factory.mktemp("joint_types")))
@@ -174,8 +191,8 @@ def _make_beam(lr):
 
 def _case_args(case: str, request) -> dict:
     """
-    _load's arguments for a test case: FN_PATH_MODEL, or its copy with stateful contacts, couplers or the other joint
-    types (by the case's prefix)
+    _load's arguments for a test case: FN_PATH_MODEL, or its copy with stateful contacts, couplers, the other joint
+    types or more than 32 bodies (by the case's prefix)
     """
     if case.startswith("stateful-contacts"):
         return {"path": request.getfixturevalue("stateful_contacts_path")}
@@ -183,6 +200,10 @@ def _case_args(case: str, request) -> dict:
         return {"path": request.getfixturevalue("couplers_path")}
     if case.startswith("joint-types"):
         return {"path": request.getfixturevalue("joint_types_path"), "beam": True}
+    if case.startswith("extra-bodies-couplers"):
+        return {"path": request.getfixturevalue("extra_bodies_couplers_path")}
+    if case.startswith("extra-bodies"):
+        return {"path": request.getfixturevalue("extra_bodies_path")}
     return {}
 
 
@@ -263,9 +284,11 @@ def _realized(lr, outputs: list[str], implicit_step_scale: float = 1.0, project:
 
 # --- stages ---
 
-@pytest.mark.parametrize("case", ["model", "joint-types"])
+@pytest.mark.parametrize("case", ["model", "joint-types", "extra-bodies"])
 def test_kinematics(case, request):
     lr = _load(**_case_args(case, request))
+    if case == "extra-bodies":
+        _check_extra_bodies(lr.model)
     m, d = lr.model, lr.data
     ref, _ = _realized(lr, KINEMATICS)
     pipeline.get(m, d).kinematics(m, d)
@@ -320,9 +343,10 @@ def test_muscle_passes_write_their_outputs_only():
     _check(d, ref, fields)
 
 
+@pytest.mark.parametrize("case", ["model", "extra-bodies"])
 @pytest.mark.parametrize("explicit_gravity", [True, False], ids=["gravity-force", "gravity-acceleration"])
-def test_forces(explicit_gravity):
-    lr = _load(explicit_gravity=explicit_gravity)
+def test_forces(explicit_gravity, case, request):
+    lr = _load(explicit_gravity=explicit_gravity, **_case_args(case, request))
     m, d = lr.model, lr.data
     ref, _ = _realized(lr, FORCES)
     assert int(d.nacon.numpy()[0]) > 0 and np.abs(ref["body_F_contact"]).max() > 0.0, "the test needs contacts"
@@ -338,7 +362,7 @@ def test_forces_stateful_contacts(stateful_contacts_path):
     _check(d, ref, STATEFUL_FORCES)
 
 
-@pytest.mark.parametrize("case", ["model", "joint-types"])
+@pytest.mark.parametrize("case", ["model", "joint-types", "extra-bodies"])
 @pytest.mark.parametrize("explicit_gravity", [True, False], ids=["gravity-force", "gravity-acceleration"])
 def test_dynamics(explicit_gravity, case, request):
     lr = _load(explicit_gravity=explicit_gravity, **_case_args(case, request))
@@ -434,10 +458,11 @@ def test_stages_skip_done_worlds():
 
 # --- the pipeline ---
 
-@pytest.mark.parametrize("case", ["model", "stateful-contacts", "couplers", "couplers-projected", "joint-types"])
+@pytest.mark.parametrize("case", ["model", "stateful-contacts", "couplers", "couplers-projected", "joint-types",
+                                  "extra-bodies", "extra-bodies-couplers-projected"])
 def test_fwd_matches_warp(case, request):
-    """ couplers-projected: from a state off the couplers, fwd(project=True) """
-    stateful, project = case == "stateful-contacts", case == "couplers-projected"
+    """ ...-projected: from a state off the couplers, fwd(project=True) """
+    stateful, project = case == "stateful-contacts", case.endswith("couplers-projected")
     lr = _load(**_case_args(case, request))
     m, d = lr.model, lr.data
     fields = KINEMATICS + MUSCLE_DYNAMICS + MUSCLE_OBSERVATIONS + (STATEFUL_FORCES if stateful else FORCES) + \
@@ -515,8 +540,10 @@ def _steps(m, d, fused: bool, n: int = 1, dt: float = 0.01) -> dict:
 
 
 # Each case on its own: the model, the model with stateful contacts, each implicit damping option, the model with
-# couplers, alone and with implicit damping, and with the other joint types
-STEP_CASES = ["model", "stateful-contacts"] + IMPLICIT + ["couplers", "couplers-implicit_damping", "joint-types"]
+# couplers, alone and with implicit damping, with the other joint types, and with more than 32 bodies, alone and with
+# couplers
+STEP_CASES = ["model", "stateful-contacts"] + IMPLICIT + ["couplers", "couplers-implicit_damping", "joint-types",
+                                                          "extra-bodies", "extra-bodies-couplers"]
 
 
 def _check_on_couplers(m, d, s0: dict):
@@ -624,7 +651,7 @@ def test_step_many_steps(implicit):
     assert abs(counts[True] / counts[False] - 1.0) < 0.05
 
 
-@pytest.mark.parametrize("case", ["model", "stateful-contacts", "couplers", "joint-types"])
+@pytest.mark.parametrize("case", ["model", "stateful-contacts", "couplers", "joint-types", "extra-bodies"])
 def test_step_leaves_state_realized(case, request):
     """
     The step's derivatives and observations are those of a Warp fwd of its final state (the observations by the

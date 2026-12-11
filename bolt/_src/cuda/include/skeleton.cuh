@@ -1,14 +1,16 @@
-// The fused skeleton kernels: one warp per world, lane b owns body b (nbody <= 32), the tree swept one level at a time
-// with a __syncwarp() between levels and the values other lanes read (parent and child poses, velocities, inertias)
-// in the world's shared memory. Every Data field the replaced Warp kernels write is written, with the same values,
+// The fused skeleton kernels: one warp per world, lane l owns bodies l, l + 32, ... (its slots k < NSLOT: one up to
+// 32 bodies), the tree swept one level at a time (a lane's bodies of the level in slot order) with a __syncwarp()
+// between levels and the values other lanes read (parent and child poses, velocities, inertias) in the world's shared
+// memory. Every Data field the replaced Warp kernels write is written, with the same values,
 // except the articulated-body intermediates nothing else reads (body_P, body_PPlus, body_eps, body_zPlus), and the
 // outputs only the observations read, which only the OBSERVE variants write (kin_kernel<true>, dyn_world<true>).
 //
 // Include after the generated model header, which defines namespace model: the sizes (NB, NQ, NV, NLEV, NFN, NCST,
-// NSCR, WPB), the level offsets LEV_OFF (bodies are numbered level by level), and the per-body tables PARENT, TYPE,
-// QADR, DADR, NDOF, CST, FREE_ON_GROUND, children lists (ABA: the Model's body_children; SUB: by parent id, including
-// the roots under ground), the function counts, the set of mobilizer types MOB_TYPES, and the coordinate couplers'
-// (NCPL, their functions the last NCPL) coordinates' and dofs' addresses CPL_INDEP_Q, CPL_INDEP_D, CPL_DEP_Q, CPL_DEP_D.
+// NSCR, WPB, NSLOT), the level offsets LEV_OFF (bodies are numbered level by level), and the per-body tables PARENT,
+// TYPE, QADR, DADR, NDOF, CST, FREE_ON_GROUND, children lists (ABA: the Model's body_children; SUB: by parent id,
+// including the roots under ground), the function counts, the set of mobilizer types MOB_TYPES, and the coordinate
+// couplers' (NCPL, their functions the last NCPL) coordinates' and dofs' addresses CPL_INDEP_Q, CPL_INDEP_D, CPL_DEP_Q,
+// CPL_DEP_D.
 #pragma once
 
 #include <type_traits>
@@ -225,7 +227,32 @@ __device__ inline void project(const KinArgs& a, int w, int lane) {
     }
 }
 
-// Per-lane position state the velocity stage reuses (the Jacobians are in shared memory)
+// A lane's body in its slot k: b = lane + 32 k, and its model constants (zeros past the last body, active = false)
+struct Body {
+    int b, lev, type, qadr, dadr, ndof, cid, pid;
+    bool active;
+};
+
+__device__ inline Body body_of(int lane, int k) {
+    Body y;
+    y.b = lane + 32 * k;
+    y.active = y.b < model::NB;
+    y.lev = y.active ? model::LEVEL[y.b] : -1;
+    y.type = 0, y.qadr = 0, y.dadr = 0, y.ndof = 0, y.cid = -1, y.pid = 0;
+    if (y.active) {
+        y.type = model::TYPE[y.b], y.qadr = model::QADR[y.b], y.dadr = model::DADR[y.b], y.ndof = model::NDOF[y.b];
+        y.cid = model::CST[y.b], y.pid = model::PARENT[y.b];
+    }
+    return y;
+}
+
+// Calls f(k) for each of a lane's slots k, in order (one slot up to 32 bodies)
+template <typename F> __device__ __forceinline__ void for_slots(F&& f) {
+#pragma unroll
+    for (int k = 0; k < model::NSLOT; ++k) f(k);
+}
+
+// Per-body position state the velocity stage reuses (the Jacobians are in shared memory)
 struct BodyPos {
     vec3 r_MB_F;  // X_MB's translation in F
     vec3 phi;
@@ -247,8 +274,7 @@ __device__ inline void load_custom_axes(const KinArgs& a, int cid, CustomAxes& c
 // calc_body_transforms, joint_velocity_jacobian, joint_independent_kinematics, com_pos (OBS: see kin_kernel).
 // PROJECT: realize_position's project onto the coordinate couplers, then the functions of the projected coordinates
 template <bool OBS, bool PROJECT>
-__device__ inline void kin_position(const KinArgs& a, int w, int b, KinShared& s, BodyPos& bp) {
-    const int lane = b;
+__device__ inline void kin_position(const KinArgs& a, int w, int lane, KinShared& s, BodyPos (&bps)[model::NSLOT]) {
     eval_functions<OBS>(a, w, lane, s);
     __syncwarp();
     if constexpr (PROJECT && model::NCPL > 0) {
@@ -257,75 +283,83 @@ __device__ inline void kin_position(const KinArgs& a, int w, int b, KinShared& s
         eval_functions<OBS>(a, w, lane, s);
         __syncwarp();
     }
+    Body ys[model::NSLOT];
+    for_slots([&](int k) { ys[k] = body_of(lane, k); });
 
-    const bool active = b < model::NB;
-    const int lev = active ? model::LEVEL[b] : -1;
-    int type = 0, qadr = 0, dadr = 0, ndof = 0, cid = -1, pid = 0;
-    if (active) {
-        type = model::TYPE[b], qadr = model::QADR[b], dadr = model::DADR[b], ndof = model::NDOF[b];
-        cid = model::CST[b], pid = model::PARENT[b];
-    }
-    load_custom_axes(a, cid, bp.cst);
-    if constexpr (has_mob(model::MOB_TYPES, MOB_BEAM) || has_mob(model::MOB_TYPES, MOB_ELLIPSOID))
-        bp.extra = active ? a.mob_extra_info[b] : vec3();
-
-    // Mobilizer transform and across-joint Jacobian (lane-local)
-    transform X_FM;
-    if (active) {
-        vec3* scratch_out = a.mob_scratch + (w * model::NB + b) * model::NSCR;
+    // Mobilizer transforms and across-joint Jacobians (lane-local), and X_PB
+    transform X_FMs[model::NSLOT], X_PBs[model::NSLOT];
+    for_slots([&](int k) {
+        const auto [b, lev, type, qadr, dadr, ndof, cid, pid, active] = ys[k];
+        BodyPos& bp = bps[k];
+        load_custom_axes(a, cid, bp.cst);
+        if constexpr (has_mob(model::MOB_TYPES, MOB_BEAM) || has_mob(model::MOB_TYPES, MOB_ELLIPSOID))
+            bp.extra = active ? a.mob_extra_info[b] : vec3();
+        transform& X_FM = X_FMs[k];
+        if (active) {
+            vec3* scratch_out = a.mob_scratch + (w * model::NB + b) * model::NSCR;
 #pragma unroll
-        for (int i = 0; i < 6; ++i) bp.scratch[i] = vec3();
-        if (type == MOB_CUSTOM) {
-            // _fetch_fn_into_cst
+            for (int i = 0; i < 6; ++i) bp.scratch[i] = vec3();
+            if (type == MOB_CUSTOM) {
+                // _fetch_fn_into_cst
 #pragma unroll
-            for (int i = 0; i < 3; ++i) {
-                vec3 rot = s.fn[6 * cid + i], trans = s.fn[6 * cid + 3 + i];
-                bp.scratch[SCR_ROT_F][i] = rot[0];
-                bp.scratch[SCR_ROT_DF][i] = rot[1];
-                bp.scratch[SCR_ROT_D2F][i] = rot[2];
-                bp.scratch[SCR_TRANS_F][i] = trans[0];
-                bp.scratch[SCR_TRANS_DF][i] = trans[1];
-                bp.scratch[SCR_TRANS_D2F][i] = trans[2];
+                for (int i = 0; i < 3; ++i) {
+                    vec3 rot = s.fn[6 * cid + i], trans = s.fn[6 * cid + 3 + i];
+                    bp.scratch[SCR_ROT_F][i] = rot[0];
+                    bp.scratch[SCR_ROT_DF][i] = rot[1];
+                    bp.scratch[SCR_ROT_D2F][i] = rot[2];
+                    bp.scratch[SCR_TRANS_F][i] = trans[0];
+                    bp.scratch[SCR_TRANS_DF][i] = trans[1];
+                    bp.scratch[SCR_TRANS_D2F][i] = trans[2];
+                }
+                if constexpr (OBS && model::NSCR >= 6) {
+#pragma unroll
+                    for (int i = 0; i < 6; ++i) scratch_out[i] = bp.scratch[i];
+                }
             }
-            if constexpr (OBS && model::NSCR >= 6) {
+            X_FM = calc_X_FM<model::MOB_TYPES>(type, a.qpos + w * model::NQ + qadr, bp.extra, bp.cst, bp.scratch);
+            if (OBS && model::NSCR >= 1 && has_mob(model::MOB_TYPES & ANGLE_MOBS, type))
+                scratch_out[0] = bp.scratch[0];
+            if (OBS) a.mob_X_FM[w * model::NB + b] = X_FM;
+            spatial_vector H_FM[6];
+            calc_H_FM<model::MOB_TYPES>(type, ndof, bp.extra, bp.cst, bp.scratch, H_FM);
 #pragma unroll
-                for (int i = 0; i < 6; ++i) scratch_out[i] = bp.scratch[i];
-            }
+            for (int i = 0; i < 6; ++i)
+                if (i < ndof) {
+                    s.H_FM[dadr + i] = H_FM[i];
+                    if (OBS) a.mob_H_FM[w * model::NV + dadr + i] = H_FM[i];
+                }
         }
-        X_FM = calc_X_FM<model::MOB_TYPES>(type, a.qpos + w * model::NQ + qadr, bp.extra, bp.cst, bp.scratch);
-        if (OBS && model::NSCR >= 1 && has_mob(model::MOB_TYPES & ANGLE_MOBS, type)) scratch_out[0] = bp.scratch[0];
-        if (OBS) a.mob_X_FM[w * model::NB + b] = X_FM;
-        spatial_vector H_FM[6];
-        calc_H_FM<model::MOB_TYPES>(type, ndof, bp.extra, bp.cst, bp.scratch, H_FM);
-#pragma unroll
-        for (int i = 0; i < 6; ++i)
-            if (i < ndof) {
-                s.H_FM[dadr + i] = H_FM[i];
-                if (OBS) a.mob_H_FM[w * model::NV + dadr + i] = H_FM[i];
-            }
-    }
 
-    // Body transforms (_body_transforms): X_PB lane-parallel, then X_GB level by level
-    transform X_PB = wp::transform_identity<float>();
-    if (active && b > 0) {
-        transform X_PF = model::FREE_ON_GROUND[b] ? wp::transform_identity<float>() : a.mob_X_PF[b];
-        X_PB = wp::mul(wp::mul(X_PF, X_FM), a.mob_X_MB[b]);
-    }
-    if (OBS && active) a.mob_X_PB[w * model::NB + b] = X_PB;
-    if (b == 0) s.X_GB[0] = wp::transform_identity<float>();
+        // Body transforms (_body_transforms): X_PB lane-parallel, then X_GB level by level
+        transform& X_PB = X_PBs[k];
+        X_PB = wp::transform_identity<float>();
+        if (active && b > 0) {
+            transform X_PF = model::FREE_ON_GROUND[b] ? wp::transform_identity<float>() : a.mob_X_PF[b];
+            X_PB = wp::mul(wp::mul(X_PF, X_FM), a.mob_X_MB[b]);
+        }
+        if (OBS && active) a.mob_X_PB[w * model::NB + b] = X_PB;
+    });
+    if (lane == 0) s.X_GB[0] = wp::transform_identity<float>();
     __syncwarp();
     for_levels(1, [&](int l) {
-        if (active && lev == l) s.X_GB[b] = wp::mul(s.X_GB[pid], X_PB);
+        for_slots([&](int k) {
+            const auto [b, lev, type, qadr, dadr, ndof, cid, pid, active] = ys[k];
+            if (active && lev == l) s.X_GB[b] = wp::mul(s.X_GB[pid], X_PBs[k]);
+        });
     });
     warp_store(a.mob_X_GB + w * model::NB, s.X_GB, model::NB, lane);
 
-    vec3 com;  // (OBS)
-    if (active) {
+    vec3 coms[model::NSLOT];  // (OBS)
+    for_slots([&](int k) {
+        const auto [b, lev, type, qadr, dadr, ndof, cid, pid, active] = ys[k];
+        BodyPos& bp = bps[k];
+        if (!active) return;
         const transform X_GP = s.X_GB[pid];
         const transform X_GB = s.X_GB[b];
         // H_PB_G (_parent_to_child_joint_velocity_jacobian_in_ground)
         quat R_GF = wp::mul(wp::transform_get_rotation(X_GP), wp::transform_get_rotation(a.mob_X_PF[b]));
-        bp.r_MB_F = wp::quat_rotate(wp::transform_get_rotation(X_FM), wp::transform_get_translation(a.mob_X_MB[b]));
+        bp.r_MB_F =
+            wp::quat_rotate(wp::transform_get_rotation(X_FMs[k]), wp::transform_get_translation(a.mob_X_MB[b]));
 #pragma unroll
         for (int i = 0; i < 6; ++i)
             if (i < ndof) {
@@ -336,7 +370,7 @@ __device__ inline void kin_position(const KinArgs& a, int w, int b, KinShared& s
             }
         // _joint_independent_kinematics (not ground)
         if (b > 0) {
-            bp.phi = wp::quat_rotate(wp::transform_get_rotation(X_GP), wp::transform_get_translation(X_PB));
+            bp.phi = wp::quat_rotate(wp::transform_get_rotation(X_GP), wp::transform_get_translation(X_PBs[k]));
             quat R_GB = wp::transform_get_rotation(X_GB);
             mat33 G_Bo_G = reexpress_inertia(a.body_unit_inertia[b], wp::quat_inverse(R_GB));
             vec3 p_BBc_G = wp::quat_rotate(R_GB, a.body_mass_center[b]);
@@ -346,13 +380,13 @@ __device__ inline void kin_position(const KinArgs& a, int w, int b, KinShared& s
             s.pos.phi[b] = bp.phi;
             s.pos.Mk[b] = bp.Mk;
             if (OBS) {
-                com = wp::add(wp::transform_get_translation(X_GB), p_BBc_G);
-                a.body_COM_G[w * model::NB + b] = com;
+                coms[k] = wp::add(wp::transform_get_translation(X_GB), p_BBc_G);
+                a.body_COM_G[w * model::NB + b] = coms[k];
             }
         } else if (OBS) {
-            com = a.body_COM_G[w * model::NB];
+            coms[k] = a.body_COM_G[w * model::NB];
         }
-    }
+    });
     __syncwarp();
     warp_store(a.mob_H + w * model::NV, s.H, model::NV, lane);
     // (not the ground's: never written)
@@ -360,94 +394,123 @@ __device__ inline void kin_position(const KinArgs& a, int w, int b, KinShared& s
     warp_store(a.body_Mk_G + w * model::NB + 1, s.pos.Mk + 1, model::NB - 1, lane);
     if constexpr (!OBS) return;
     __syncwarp();
-    if (active) {
-        s.sub.com[b] = wp::mul(com, a.body_mass[b]);
-        s.sub.mass[b] = a.body_mass[b];
-    }
+    for_slots([&](int k) {
+        const int b = ys[k].b;
+        if (ys[k].active) {
+            s.sub.com[b] = wp::mul(coms[k], a.body_mass[b]);
+            s.sub.mass[b] = a.body_mass[b];
+        }
+    });
     __syncwarp();
 
     // Subtree centers of mass, deepest level first (_subtree_com: a parent adds its children in decreasing id order)
     for_levels_down([&](int l) {
-        if (active && lev == l) {
-            vec3 c = s.sub.com[b];
+        for_slots([&](int k) {
+            const auto [b, lev, type, qadr, dadr, ndof, cid, pid, active] = ys[k];
+            if (active && lev == l) {
+                vec3 c = s.sub.com[b];
+                float m = s.sub.mass[b];
+                for (int j = model::SUB_ADR[b + 1] - 1; j >= model::SUB_ADR[b]; --j) {
+                    int child = model::SUB_CHILDREN[j];
+                    c = wp::add(c, s.sub.com[child]);
+                    m = m + s.sub.mass[child];
+                }
+                if (b == 0 && model::GROUND_SELF_PARENT) {  // ground is its own parent: it adds itself last
+                    c = wp::add(c, c);
+                    m = m + m;
+                }
+                s.sub.com[b] = c;
+                s.sub.mass[b] = m;
+            }
+        });
+    });
+    for_slots([&](int k) {
+        const int b = ys[k].b;
+        if (ys[k].active) {
             float m = s.sub.mass[b];
-            for (int k = model::SUB_ADR[b + 1] - 1; k >= model::SUB_ADR[b]; --k) {
-                int child = model::SUB_CHILDREN[k];
-                c = wp::add(c, s.sub.com[child]);
-                m = m + s.sub.mass[child];
-            }
-            if (b == 0 && model::GROUND_SELF_PARENT) {  // ground is its own parent: it adds itself last
-                c = wp::add(c, c);
-                m = m + m;
-            }
-            s.sub.com[b] = c;
-            s.sub.mass[b] = m;
+            vec3 c = s.sub.com[b];
+            if (m != 0.0f) c = wp::div(c, m);
+            a.subtree_com[w * model::NB + b] = c;
+            a.subtree_mass[w * model::NB + b] = m;
         }
     });
-    if (active) {
-        float m = s.sub.mass[b];
-        vec3 c = s.sub.com[b];
-        if (m != 0.0f) c = wp::div(c, m);
-        a.subtree_com[w * model::NB + b] = c;
-        a.subtree_mass[w * model::NB + b] = m;
-    }
 }
+
+// Per-body velocity state between the velocity stage's sweeps
+struct BodyVel {
+    float qv[6];
+    spatial_vector V_PB_G, gyro, A;
+};
 
 // realize_velocity's skeleton kernels: calc_q_dot, compute_body_velocities, joint_velocity_jacobian_dot,
 // compute_parent_to_child_accelerations, joint_independent_kinematics_vel (gyroscopic, coriolis, centrifugal)
 template <bool OBS>
-__device__ inline void kin_velocity(const KinArgs& a, int w, int b, KinShared& s, const BodyPos& bp) {
-    const bool active = b < model::NB;
-    const int lev = active ? model::LEVEL[b] : -1;
-    int type = 0, qadr = 0, dadr = 0, ndof = 0, pid = 0;
-    if (active) {
-        type = model::TYPE[b], qadr = model::QADR[b], dadr = model::DADR[b], ndof = model::NDOF[b];
-        pid = model::PARENT[b];
-    }
-    float qv[6];
+__device__ inline void kin_velocity(const KinArgs& a, int w, int lane, KinShared& s,
+                                    const BodyPos (&bps)[model::NSLOT]) {
+    Body ys[model::NSLOT];
+    for_slots([&](int k) { ys[k] = body_of(lane, k); });
+    BodyVel bvs[model::NSLOT];
+    spatial_vector V_FMs[model::NSLOT];
+    for_slots([&](int k) {
+        const auto [b, lev, type, qadr, dadr, ndof, cid, pid, active] = ys[k];
+        float* qv = bvs[k].qv;
 #pragma unroll
-    for (int i = 0; i < 6; ++i) qv[i] = (active && i < ndof) ? a.qvel[w * model::NV + dadr + i] : 0.0f;
-    const spatial_vector* H_FM = s.H_FM + dadr;
-    const spatial_vector* H = s.H + dadr;
-    const float* u = a.qvel + w * model::NV + dadr;
+        for (int i = 0; i < 6; ++i) qv[i] = (active && i < ndof) ? a.qvel[w * model::NV + dadr + i] : 0.0f;
+        const spatial_vector* H_FM = s.H_FM + dadr;
+        const spatial_vector* H = s.H + dadr;
+        const float* u = a.qvel + w * model::NV + dadr;
 
-    spatial_vector V_FM, V_PB_G;
-    if (active) {
-        // qdot = N u
-        float qd[7];
-        multiply_by_N<model::MOB_TYPES>(type, ndof, a.qpos + w * model::NQ + qadr, qv, qd);
-        int nq = model::NQPOS[b];
+        spatial_vector &V_FM = V_FMs[k], &V_PB_G = bvs[k].V_PB_G;
+        if (active) {
+            // qdot = N u
+            float qd[7];
+            multiply_by_N<model::MOB_TYPES>(type, ndof, a.qpos + w * model::NQ + qadr, qv, qd);
+            int nq = model::NQPOS[b];
 #pragma unroll
-        for (int i = 0; i < 7; ++i)
-            if (i < nq) a.qdot[w * model::NQ + qadr + i] = qd[i];
-        // _compute_body_velocities
+            for (int i = 0; i < 7; ++i)
+                if (i < nq) a.qdot[w * model::NQ + qadr + i] = qd[i];
+            // _compute_body_velocities
 #pragma unroll 1
-        for (int i = 0; i < ndof; ++i) {
-            V_FM = wp::add(V_FM, wp::mul(H_FM[i], u[i]));
-            V_PB_G = wp::add(V_PB_G, wp::mul(H[i], u[i]));
+            for (int i = 0; i < ndof; ++i) {
+                V_FM = wp::add(V_FM, wp::mul(H_FM[i], u[i]));
+                V_PB_G = wp::add(V_PB_G, wp::mul(H[i], u[i]));
+            }
+            if (OBS) {
+                a.body_V_FM[w * model::NB + b] = V_FM;
+                a.body_V_PB_G[w * model::NB + b] = V_PB_G;
+            }
+            if (b == 0) s.V_GB[0] = a.body_V_GB[w * model::NB];  // never written: keeps its (zero) value
         }
-        if (OBS) {
-            a.body_V_FM[w * model::NB + b] = V_FM;
-            a.body_V_PB_G[w * model::NB + b] = V_PB_G;
-        }
-        if (b == 0) s.V_GB[0] = a.body_V_GB[w * model::NB];  // never written: keeps its (zero) value
-    }
+    });
     __syncwarp();
 
     // V_GB, level by level (_compute_body_velocities_in_ground)
     for_levels(1, [&](int l) {
-        if (active && lev == l) s.V_GB[b] = wp::add(multiply_phi_transpose(bp.phi, s.V_GB[pid]), V_PB_G);
+        for_slots([&](int k) {
+            const auto [b, lev, type, qadr, dadr, ndof, cid, pid, active] = ys[k];
+            if (active && lev == l)
+                s.V_GB[b] = wp::add(multiply_phi_transpose(bps[k].phi, s.V_GB[pid]), bvs[k].V_PB_G);
+        });
     });
-    warp_store(a.body_V_GB + w * model::NB, s.V_GB, model::NB, b);
+    warp_store(a.body_V_GB + w * model::NB, s.V_GB, model::NB, lane);
 
-    spatial_vector VD_PB_G, gyro, A;
-    if (active && b > 0) {
-        // _gyroscopic_forces
-        vec3 w_GB = wp::spatial_top(s.V_GB[b]);
-        gyro = wp::mul(bp.Mk.m, sv(wp::cross(w_GB, wp::mul(bp.Mk.G, w_GB)), wp::cross(w_GB, wp::cross(w_GB, bp.Mk.p))));
-        s.vel.gyro[b] = gyro;
-    }
-    if (active) {
+    for_slots([&](int k) {
+        const auto [b, lev, type, qadr, dadr, ndof, cid, pid, active] = ys[k];
+        const BodyPos& bp = bps[k];
+        BodyVel& bv = bvs[k];
+        const float* qv = bv.qv;
+        const spatial_vector* H_FM = s.H_FM + dadr;
+        const spatial_vector* H = s.H + dadr;
+        const float* u = a.qvel + w * model::NV + dadr;
+        spatial_vector VD_PB_G;
+        if (active && b > 0) {
+            // _gyroscopic_forces
+            vec3 w_GB = wp::spatial_top(s.V_GB[b]);
+            bv.gyro = wp::mul(bp.Mk.m,
+                              sv(wp::cross(w_GB, wp::mul(bp.Mk.G, w_GB)), wp::cross(w_GB, wp::cross(w_GB, bp.Mk.p))));
+            s.vel.gyro[b] = bv.gyro;
+        }
+        if (!active) return;
         // HDot_FM (_across_joint_velocity_jacobian_dot) and HDot_PB_G
         // (_parent_to_child_joint_velocity_jacobian_in_ground_dot), a column at a time
         const bool custom = type == MOB_CUSTOM;
@@ -458,7 +521,7 @@ __device__ inline void kin_velocity(const KinArgs& a, int w, int b, KinShared& s
         quat R_GF = wp::mul(wp::transform_get_rotation(X_GP), wp::transform_get_rotation(a.mob_X_PF[b]));
         vec3 w_GF = wp::spatial_top(s.V_GB[pid]);
         const vec3 r_MB_F = bp.r_MB_F;
-        vec3 w_FM = wp::spatial_top(V_FM);
+        vec3 w_FM = wp::spatial_top(V_FMs[k]);
         vec3 w_FM_x_r_MB_f = wp::cross(w_FM, r_MB_F);
 #pragma unroll 1
         for (int i = 0; i < ndof; ++i) {
@@ -484,41 +547,49 @@ __device__ inline void kin_velocity(const KinArgs& a, int w, int b, KinShared& s
             // _coriolis_acceleration's own part (every velocity is known: no level sweep)
             spatial_vector V_GB = s.V_GB[b], V_GP = s.V_GB[pid];
             vec3 w_GP = wp::spatial_top(V_GP);
-            A = sv(wp::spatial_top(VD_PB_G),
-                   wp::add(wp::spatial_bottom(VD_PB_G),
-                           wp::cross(w_GP, wp::sub(wp::spatial_bottom(V_GB), wp::spatial_bottom(V_GP)))));
-            s.vel.coriolis[b] = A;
+            bv.A = sv(wp::spatial_top(VD_PB_G),
+                      wp::add(wp::spatial_bottom(VD_PB_G),
+                              wp::cross(w_GP, wp::sub(wp::spatial_bottom(V_GB), wp::spatial_bottom(V_GP)))));
+            s.vel.coriolis[b] = bv.A;
         }
-    }
+    });
     __syncwarp();
-    warp_store(a.body_gyro_force + w * model::NB + 1, s.vel.gyro + 1, model::NB - 1, b);
-    warp_store(a.mob_coriolis_acc + w * model::NB + 1, s.vel.coriolis + 1, model::NB - 1, b);
+    warp_store(a.body_gyro_force + w * model::NB + 1, s.vel.gyro + 1, model::NB - 1, lane);
+    warp_store(a.mob_coriolis_acc + w * model::NB + 1, s.vel.coriolis + 1, model::NB - 1, lane);
     if constexpr (!OBS) return;
     __syncwarp();
-    if (b == 0) s.tca[0] = a.body_total_coriolis_acc[w * model::NB];  // never written
+    if (lane == 0) s.tca[0] = a.body_total_coriolis_acc[w * model::NB];  // never written
     __syncwarp();
 
     // Total coriolis accelerations, level by level (_coriolis_acceleration)
     for_levels(1, [&](int l) {
-        if (active && lev == l) {
-            spatial_vector tca = wp::add(multiply_phi_transpose(bp.phi, s.tca[pid]), A);
-            s.tca[b] = tca;
-            a.body_total_coriolis_acc[w * model::NB + b] = tca;
-        }
+        for_slots([&](int k) {
+            const auto [b, lev, type, qadr, dadr, ndof, cid, pid, active] = ys[k];
+            if (active && lev == l) {
+                spatial_vector tca = wp::add(multiply_phi_transpose(bps[k].phi, s.tca[pid]), bvs[k].A);
+                s.tca[b] = tca;
+                a.body_total_coriolis_acc[w * model::NB + b] = tca;
+            }
+        });
     });
 
     // _centrifugal_forces (not ground)
-    if (active && b > 0)
-        a.body_total_centrifugal_force[w * model::NB + b] = wp::add(multiply_spatial_inertia(bp.Mk, s.tca[b]), gyro);
+    for_slots([&](int k) {
+        const int b = ys[k].b;
+        if (ys[k].active && b > 0)
+            a.body_total_centrifugal_force[w * model::NB + b] =
+                wp::add(multiply_spatial_inertia(bps[k].Mk, s.tca[b]), bvs[k].gyro);
+    });
 }
 
-// The kinematics of a world (lane b: body b, s: the world's shared memory): realize_position's and
+// The kinematics of a world (lane: its bodies lane + 32 k, s: the world's shared memory): realize_position's and
 // realize_velocity's skeleton kernels
-template <bool OBS, bool PROJECT> __device__ inline void kin_world(const KinArgs& a, int w, int b, KinShared& s) {
-    BodyPos bp;
-    kin_position<OBS, PROJECT>(a, w, b, s, bp);
+template <bool OBS, bool PROJECT>
+__device__ inline void kin_world(const KinArgs& a, int w, int lane, KinShared& s) {
+    BodyPos bps[model::NSLOT];
+    kin_position<OBS, PROJECT>(a, w, lane, s, bps);
     __syncwarp();
-    kin_velocity<OBS>(a, w, b, s, bp);
+    kin_velocity<OBS>(a, w, lane, s, bps);
 }
 
 // OBS: every output. Otherwise (the substeps) only what the later stages read: qdot (muscles), mob_X_GB and
@@ -526,6 +597,7 @@ template <bool OBS, bool PROJECT> __device__ inline void kin_world(const KinArgs
 // (dynamics). PROJECT: first projects qpos and qvel onto the coordinate couplers (kin_position)
 template <bool OBS, bool PROJECT = false> __device__ inline void kin_kernel(const KinArgs& a, int nworld) {
     // Raw storage: the Warp types have constructors, which __shared__ variables can't run
+    static_assert(sizeof(KinShared) * model::WPB <= 48 * 1024, "skeleton_spec's WPB: too much shared memory");
     __shared__ __align__(16) unsigned char storage[sizeof(KinShared) * model::WPB];
     const int w = blockIdx.x * model::WPB + threadIdx.x / 32;
     if (w >= nworld || a.integration_done[w]) return;  // uniform per warp
@@ -602,82 +674,104 @@ __device__ inline void warp_copy(T* __restrict__ dst, const T* __restrict__ src,
         if (i + lane < n) d[i + lane] = s[i + lane];
 }
 
-// The articulated-body solve of a world (lane b: body b, s: the world's shared memory):
+// The articulated-body solve of a world (lane: its bodies lane + 32 k, s: the world's shared memory):
 // realize_articulated_body_inertia, then calc_udot's solve_udot, then, with coordinate couplers,
 // constraints.constrain_accelerations. Writes qacc; with OBSERVE also the intermediates only the user API and
 // post-processing read (mob_G, mob_DI, body_articulated_centrifugal_force, body_A_GB), which the substeps skip. With
 // implicit damping (model::IMPLICIT_DAMPING, IMPLICIT_FRICTION_DAMPING): for a step of
 // implicit_step_scale * actual_step_size
 template <bool OBSERVE>
-__device__ inline void dyn_world(const DynArgs& a, int w, int b, DynShared& s, float implicit_step_scale) {
-    // The ground (body 0, the only body of level 0) has no dofs and no parent: the sweeps skip it
-    const bool active = b > 0 && b < model::NB;
-    const int lev = active ? model::LEVEL[b] : -1;
-    int dadr = 0, ndof = 0, pid = 0, child_begin = 0, child_end = 0;
-    vec3 phi;
-    const int bw = w * model::NB + b;
-    if (active) {
-        dadr = model::DADR[b], ndof = model::NDOF[b], pid = model::PARENT[b];
-        child_begin = model::ABA_ADR[b], child_end = model::ABA_ADR[b + 1];
-        phi = a.mob_phi[bw];
-    }
-    const spatial_vector* H = s.H + dadr;
-    spatial_vector* G = s.G + dadr;
-    spatial_vector* DI = s.DI + dadr;
+__device__ inline void dyn_world(const DynArgs& a, int w, int lane, DynShared& s, float implicit_step_scale) {
+    // A body's constants and the state it carries between the sweeps. The ground (body 0, the only body of level 0) has
+    // no dofs and no parent: the sweeps skip it
+    struct DynBody {
+        bool active;
+        int b, lev, dadr, ndof, pid, child_begin, child_end;
+        vec3 phi;
+        spatial_vector z, coriolis, eps;  // z: the inward pass's start
+    } ys[model::NSLOT];
+    for_slots([&](int k) {
+        DynBody& y = ys[k];
+        y.b = lane + 32 * k;
+        y.active = y.b > 0 && y.b < model::NB;
+        y.lev = y.active ? model::LEVEL[y.b] : -1;
+        y.dadr = 0, y.ndof = 0, y.pid = 0, y.child_begin = 0, y.child_end = 0;
+        if (y.active) {
+            y.dadr = model::DADR[y.b], y.ndof = model::NDOF[y.b], y.pid = model::PARENT[y.b];
+            y.child_begin = model::ABA_ADR[y.b], y.child_end = model::ABA_ADR[y.b + 1];
+            y.phi = a.mob_phi[w * model::NB + y.b];
+        }
+    });
 
     float h = 0.0f;  // the implicit damping's step
     if constexpr (model::IMPLICIT_DAMPING || model::IMPLICIT_FRICTION_DAMPING)
         h = a.actual_step_size[w] * implicit_step_scale;
 
-    spatial_vector z, coriolis;  // z: the inward pass's start
     {  // (P's scope: its registers are free for the solve)
         // _initialize_articulated_inertia (loaded first, with the copies' loads in flight): M, + h C with implicit
         // friction damping
-        ArticulatedInertia P;
-        if (active) {
-            P = spatial_to_articulated(a.body_Mk_G[bw]);
-            if constexpr (model::IMPLICIT_FRICTION_DAMPING)
-                P = articulated_add(P, contact_damping_inertia(h, a.body_C_contact[bw]));
-        }
-        warp_copy<model::NV>(s.H, a.mob_H + w * model::NV, b);
-        warp_copy<model::NV>(s.ufrc, a.ufrc_total + w * model::NV, b);
-        if (b == 0) s.A[0] = a.body_A_GB[w * model::NB];  // the ground's: -gravity without explicit gravity
+        ArticulatedInertia P[model::NSLOT];
+        for_slots([&](int k) {
+            const int bw = w * model::NB + ys[k].b;
+            if (ys[k].active) {
+                P[k] = spatial_to_articulated(a.body_Mk_G[bw]);
+                if constexpr (model::IMPLICIT_FRICTION_DAMPING)
+                    P[k] = articulated_add(P[k], contact_damping_inertia(h, a.body_C_contact[bw]));
+            }
+        });
+        warp_copy<model::NV>(s.H, a.mob_H + w * model::NV, lane);
+        warp_copy<model::NV>(s.ufrc, a.ufrc_total + w * model::NV, lane);
+        if (lane == 0) s.A[0] = a.body_A_GB[w * model::NB];  // the ground's: -gravity without explicit gravity
         __syncwarp();
         // Deepest level first: add the children's P+, then P+, G, DI (_articulated_inertia_body)
         for_levels_down([&](int l) {
-            if (lev == l) {
-                for (int k = child_begin; k < child_end; ++k)
-                    P = articulated_add(P, s.PPlus_shifted[model::ABA_CHILDREN[k]]);
-                ArticulatedInertia PPlus = abi_dispatch(ndof, P, H, a.dof_armature + dadr, a.dof_damping + dadr, h,
-                                                        G, DI);
-                s.PPlus_shifted[b] = articulated_shift(PPlus, phi);
-            }
+            for_slots([&](int k) {
+                const DynBody& y = ys[k];
+                if (y.lev == l) {
+                    for (int j = y.child_begin; j < y.child_end; ++j)
+                        P[k] = articulated_add(P[k], s.PPlus_shifted[model::ABA_CHILDREN[j]]);
+                    ArticulatedInertia PPlus = abi_dispatch(y.ndof, P[k], s.H + y.dadr, a.dof_armature + y.dadr,
+                                                            a.dof_damping + y.dadr, h, s.G + y.dadr, s.DI + y.dadr);
+                    s.PPlus_shifted[y.b] = articulated_shift(PPlus, y.phi);
+                }
+            });
         });
         // _articulated_body_velocity, and the inward pass's z = c - F (_udot_inward_body)
-        if (active) {
-            coriolis = a.mob_coriolis_acc[bw];
-            spatial_vector c = wp::add(articulated_mul(P, coriolis), a.body_gyro_force[bw]);
-            if (OBSERVE) a.body_articulated_centrifugal_force[bw] = c;
-            z = wp::sub(c, a.body_F[bw]);
-        }
+        for_slots([&](int k) {
+            DynBody& y = ys[k];
+            const int bw = w * model::NB + y.b;
+            if (y.active) {
+                y.coriolis = a.mob_coriolis_acc[bw];
+                spatial_vector c = wp::add(articulated_mul(P[k], y.coriolis), a.body_gyro_force[bw]);
+                if (OBSERVE) a.body_articulated_centrifugal_force[bw] = c;
+                y.z = wp::sub(c, a.body_F[bw]);
+            }
+        });
     }
 
     // Inward pass, deepest level first (_udot_inward_body)
-    spatial_vector eps;
     for_levels_down([&](int l) {
-        if (lev == l) {
-            for (int k = child_begin; k < child_end; ++k) z = wp::add(z, s.zPlus_shifted[model::ABA_CHILDREN[k]]);
-            spatial_vector zPlus = inward_dispatch(ndof, z, s.ufrc + dadr, H, G, eps);
-            s.zPlus_shifted[b] = multiply_phi(phi, zPlus);
-        }
+        for_slots([&](int k) {
+            DynBody& y = ys[k];
+            if (y.lev == l) {
+                for (int j = y.child_begin; j < y.child_end; ++j)
+                    y.z = wp::add(y.z, s.zPlus_shifted[model::ABA_CHILDREN[j]]);
+                spatial_vector zPlus = inward_dispatch(y.ndof, y.z, s.ufrc + y.dadr, s.H + y.dadr, s.G + y.dadr, y.eps);
+                s.zPlus_shifted[y.b] = multiply_phi(y.phi, zPlus);
+            }
+        });
     });
 
     // Outward pass (_udot_outward_body)
     for_levels(1, [&](int l) {
-        if (lev == l) {
-            spatial_vector APlus = multiply_phi_transpose(phi, s.A[pid]);
-            s.A[b] = outward_dispatch(ndof, APlus, eps, coriolis, H, G, DI, s.qacc + dadr);
-        }
+        for_slots([&](int k) {
+            const DynBody& y = ys[k];
+            if (y.lev == l) {
+                spatial_vector APlus = multiply_phi_transpose(y.phi, s.A[y.pid]);
+                s.A[y.b] = outward_dispatch(y.ndof, APlus, y.eps, y.coriolis, s.H + y.dadr, s.G + y.dadr,
+                                            s.DI + y.dadr, s.qacc + y.dadr);
+            }
+        });
     });
 
     if constexpr (model::NCPL > 0) {
@@ -686,8 +780,8 @@ __device__ inline void dyn_world(const DynArgs& a, int w, int b, DynShared& s, f
         // ground still, reusing G and DI
         constexpr int NCPL = DynShared::NCPL;
         const vec3* fn = a.cst_fn_output + w * model::NFN + model::NFN - NCPL;  // (the couplers' functions come last)
-        for (int k = b; k < NCPL; k += 32) s.cpl.scale_df[k] = a.coupler_scale[k] * fn[k][1];
-        if (b == 0) {
+        for (int k = lane; k < NCPL; k += 32) s.cpl.scale_df[k] = a.coupler_scale[k] * fn[k][1];
+        if (lane == 0) {
 #pragma unroll 1
             for (int k = 0; k < NCPL; ++k) s.cpl.A[k][0] = spatial_vector();
         }
@@ -695,27 +789,40 @@ __device__ inline void dyn_world(const DynArgs& a, int w, int b, DynShared& s, f
 #pragma unroll 1
         for (int k = 0; k < NCPL; ++k) {
             const int dep = model::CPL_DEP_D[k], indep = model::CPL_INDEP_D[k];
-            float f[6];
-#pragma unroll
-            for (int i = 0; i < 6; ++i) f[i] = dadr + i == dep ? 1.0f : dadr + i == indep ? -s.cpl.scale_df[k] : 0.0f;
             spatial_vector* A_k = s.cpl.A[k];
-            spatial_vector z_k, eps_k;
+            spatial_vector z_k[model::NSLOT], eps_k[model::NSLOT];
+            // The generalized force on a slot's dofs
+            auto force = [&](const DynBody& y, float (&f)[6]) {
+#pragma unroll
+                for (int i = 0; i < 6; ++i)
+                    f[i] = y.dadr + i == dep ? 1.0f : y.dadr + i == indep ? -s.cpl.scale_df[k] : 0.0f;
+            };
             for_levels_down([&](int l) {
-                if (lev == l) {
-                    for (int c = child_begin; c < child_end; ++c)
-                        z_k = wp::add(z_k, s.zPlus_shifted[model::ABA_CHILDREN[c]]);
-                    s.zPlus_shifted[b] = multiply_phi(phi, inward_dispatch(ndof, z_k, f, H, G, eps_k));
-                }
+                for_slots([&](int j) {
+                    const DynBody& y = ys[j];
+                    if (y.lev == l) {
+                        float f[6];
+                        force(y, f);
+                        for (int c = y.child_begin; c < y.child_end; ++c)
+                            z_k[j] = wp::add(z_k[j], s.zPlus_shifted[model::ABA_CHILDREN[c]]);
+                        s.zPlus_shifted[y.b] = multiply_phi(
+                            y.phi, inward_dispatch(y.ndof, z_k[j], f, s.H + y.dadr, s.G + y.dadr, eps_k[j]));
+                    }
+                });
             });
             for_levels(1, [&](int l) {
-                if (lev == l)
-                    A_k[b] = outward_dispatch(ndof, multiply_phi_transpose(phi, A_k[pid]), eps_k, spatial_vector(), H,
-                                              G, DI, s.cpl.Y[k] + dadr);
+                for_slots([&](int j) {
+                    const DynBody& y = ys[j];
+                    if (y.lev == l)
+                        A_k[y.b] = outward_dispatch(y.ndof, multiply_phi_transpose(y.phi, A_k[y.pid]), eps_k[j],
+                                                    spatial_vector(), s.H + y.dadr, s.G + y.dadr, s.DI + y.dadr,
+                                                    s.cpl.Y[k] + y.dadr);
+                });
             });
         }
         // (G Y) lambda = G udot_0 - b, the bias b = scale f''(q_indep) u_indep^2, by _coupler_solve's Gaussian
         // elimination (G M^-1 G^T is symmetric positive definite: no pivoting), on one lane
-        if (b == 0) {
+        if (lane == 0) {
             const float* u = a.qvel + w * model::NV;
             float GY[NCPL][NCPL], rhs[NCPL];
 #pragma unroll
@@ -745,30 +852,37 @@ __device__ inline void dyn_world(const DynArgs& a, int w, int b, DynShared& s, f
         }
         __syncwarp();
         // udot = udot_0 - Y lambda, and likewise the bodies' accelerations
-        for (int i = b; i < model::NV; i += 32) {
+        for (int i = lane; i < model::NV; i += 32) {
             float x = s.qacc[i];
 #pragma unroll 1
             for (int k = 0; k < NCPL; ++k) x -= s.cpl.lambda[k] * s.cpl.Y[k][i];
             s.qacc[i] = x;
         }
-        if (OBSERVE && active) {
-            spatial_vector A = s.A[b];
+        if (OBSERVE) {
+            for_slots([&](int j) {
+                const int b = ys[j].b;
+                if (!ys[j].active) return;
+                spatial_vector A = s.A[b];
 #pragma unroll 1
-            for (int k = 0; k < NCPL; ++k) A = wp::sub(A, wp::mul(s.cpl.lambda[k], s.cpl.A[k][b]));
-            s.A[b] = A;
+                for (int k = 0; k < NCPL; ++k) A = wp::sub(A, wp::mul(s.cpl.lambda[k], s.cpl.A[k][b]));
+                s.A[b] = A;
+            });
         }
         __syncwarp();
     }
-    warp_copy<model::NV>(a.qacc + w * model::NV, s.qacc, b);
+    warp_copy<model::NV>(a.qacc + w * model::NV, s.qacc, lane);
     if (OBSERVE) {
-        warp_copy<model::NV>(a.mob_G + w * model::NV, s.G, b);
-        warp_copy<model::NV>(a.mob_DI + w * model::NV, s.DI, b);
-        if (active) a.body_A_GB[bw] = s.A[b];
+        warp_copy<model::NV>(a.mob_G + w * model::NV, s.G, lane);
+        warp_copy<model::NV>(a.mob_DI + w * model::NV, s.DI, lane);
+        for_slots([&](int k) {
+            if (ys[k].active) a.body_A_GB[w * model::NB + ys[k].b] = s.A[ys[k].b];
+        });
     }
 }
 
 template <bool OBSERVE>
 __device__ inline void dyn_kernel(const DynArgs& a, int nworld, float implicit_step_scale) {
+    static_assert(sizeof(DynShared) * model::WPB <= 48 * 1024, "skeleton_spec's WPB: too much shared memory");
     __shared__ __align__(16) unsigned char storage[sizeof(DynShared) * model::WPB];
     const int w = blockIdx.x * model::WPB + threadIdx.x / 32;
     if (w >= nworld || a.integration_done[w]) return;

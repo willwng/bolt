@@ -141,3 +141,55 @@ def joint_types_model(out_dir: str) -> str:
         f.write(text)
     return out_path
 
+
+_BODY = """
+                <Body name="{name}">
+                    <mass>{mass}</mass>
+                    <mass_center>0 -0.05 0</mass_center>
+                    <inertia>{i} {i} {i} 0 0 0</inertia>
+                </Body>"""
+_JOINT = """
+                <{cls} name="{name}_joint">
+                    <socket_parent_frame>{name}_parent_frame</socket_parent_frame>
+                    <socket_child_frame>/bodyset/{name}</socket_child_frame>
+                    <coordinates>{coordinates}
+                    </coordinates>
+                    <frames>
+                        <PhysicalOffsetFrame name="{name}_parent_frame">
+                            <socket_parent>/bodyset/{parent}</socket_parent>
+                            <translation>{offset}</translation>
+                            <orientation>0.3 0.2 0.1</orientation>
+                        </PhysicalOffsetFrame>
+                    </frames>
+                </{cls}>"""
+# The chains of extra bodies extra_bodies_model hangs from FN_PATH_MODEL's bodies: (parent, length), each link jointed
+# to the last by a pin, a ball or a gimbal in turn. The pelvis' push the feet (the contacts) past body 32
+EXTRA_CHAINS = [("torso", 6)] + [("pelvis", 3)] * 4 + [("hand_r", 3), ("hand_l", 2)]
+
+
+def extra_bodies_model(out_dir: str, base: str | None = None) -> str:
+    """
+    Writes a copy of FN_PATH_MODEL (so FN_PATH_FILE applies), or of its copy at base (coupled_model), with the chains
+    of EXTRA_CHAINS: 23 more bodies (48, more than a warp's 32 lanes), massive and jointed, which hang from the model's
+    bodies. Returns the path
+    """
+    bodies, joints = "", ""
+    for c, (parent, n) in enumerate(EXTRA_CHAINS):
+        for i in range(n):
+            name, cls = f"extra_{c}_{i}", ("PinJoint", "BallJoint", "GimbalJoint")[(c + i) % 3]
+            ncoord = {"PinJoint": 1, "BallJoint": 3, "GimbalJoint": 3}[cls]
+            coordinates = "".join(_COORDINATE.format(name=f"{name}_q{k}", lo=-1.5, hi=1.5) for k in range(ncoord))
+            bodies += _BODY.format(name=name, mass=0.5 + 0.25 * i, i=0.002 + 0.001 * i)
+            joints += _JOINT.format(cls=cls, name=name, parent=parent if i == 0 else f"extra_{c}_{i - 1}",
+                                    coordinates=coordinates, offset="0.02 -0.1 0.03" if i else "0.05 0.05 0.05")
+    with open(base or model_path(FN_PATH_MODEL)) as f:
+        text = f.read()
+    for tag, extra in (("<BodySet name=\"bodyset\">", bodies), ("<JointSet name=\"jointset\">", joints)):
+        start = text.index(tag)
+        end = text.index("</objects>", start)
+        text = text[:end] + extra + "\n            " + text[end:]
+    out_path = os.path.join(out_dir, f"{os.path.splitext(os.path.basename(base or model_path(FN_PATH_MODEL)))[0]}"
+                                     "_extra_bodies.osim")
+    with open(out_path, "w") as f:
+        f.write(text)
+    return out_path
