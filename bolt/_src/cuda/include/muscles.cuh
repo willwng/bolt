@@ -208,7 +208,7 @@ __device__ inline ContractionOut contraction(const MuscleMetadata& mm, float pat
             float h = mm.optimal_fiber_length * sinf(mm.optimal_pennation_angle);
             fiber_length = sqrtf(h * h + fiber_length_AT * fiber_length_AT);
         } else {
-            fiber_length = minimum_AT;
+            fiber_length = minimum_fiber_length;
         }
         fiber_length = wp::clamp(fiber_length, mm.min_norm_fiber_length * mm.optimal_fiber_length,
                                  mm.max_norm_fiber_length * mm.optimal_fiber_length);

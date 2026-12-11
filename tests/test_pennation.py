@@ -171,6 +171,19 @@ def test_pennation_angle_continuous_at_minimum(comparison):
     assert np.all(jump <= bound)
 
 
+def test_rigid_tendon_fiber_length_below_minimum(comparison):
+    """
+    Below the minimum length along the tendon, calc_fiber_length returns the minimum fiber length itself, not the
+    minimum length along the tendon (which the contraction kernel's clamp would otherwise hide)
+    """
+    c = comparison
+    x = c["inputs"]
+    s_min_len = x["s_min"] * x["l_opt"]
+    below = x["path_length"] - x["tendon_slack"] < s_min_len * math.cos(consts.M_MAX_PENNATION_ANGLE)
+    assert below.any(), "the inputs must reach below the minimum length along the tendon"
+    np.testing.assert_allclose(c["bolt"]["rigid_fiber_length"][below], s_min_len[below], rtol=LENGTH_RTOL)
+
+
 def test_rigid_tendon_fiber_length_matches_opensim(comparison):
     """ Below the minimum length along the tendon both return the minimum fiber length (Bolt's, which is OpenSim's
     unless the contraction floor is longer) """
