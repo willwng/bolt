@@ -4,7 +4,8 @@
 // muscles' generalized forces in mobility space (N^T qfrc_muscle), the body / mobility force totals, and with implicit
 // friction damping the bodies' ground contact damping matrices (body_C_contact, for the dynamics). Mirrors
 // realize_forces (forces.py, hunt_crossley.py, stateful_contacts.py, limit_force.py, actuators.py) with
-// collision_driver.collision before it.
+// collision_driver.collision before it. The force parts (body_F_gravity, body_F_contact, the ufrc_ parts) are
+// observations, written only with OBS: the dynamics and the integrator read the totals and the state derivatives
 //
 // Include after the generated model header (namespace fmodel: sizes, geom and pair tables, the stateful contacts'
 // bodies and sites, the per-dof limit and actuator lists, the set of mobilizer types MOB_TYPES).
@@ -197,6 +198,7 @@ constexpr int FRC_EXPLICIT_GRAVITY = 1, FRC_LINEAR_STOP = 2;
 
 // One world's forces (the lanes over pairs, bodies (lane + 32 j), dofs, limits and actuators), with the world's
 // shared memory s
+template <bool OBS>
 __device__ inline void forces_world(const FrcArgs& a, int w, int lane, FrcShared& s, vec3 gravity, int flags) {
     const transform* X_GB = a.mob_X_GB + w * fmodel::NB;
     const spatial_vector* V_GB = a.body_V_GB + w * fmodel::NB;
@@ -258,13 +260,16 @@ __device__ inline void forces_world(const FrcArgs& a, int w, int lane, FrcShared
         float limit = 0.0f, actuator = 0.0f;
         for (int k = fmodel::LIM_ADR[d]; k < fmodel::LIM_ADR[d + 1]; ++k) limit += s.limit[fmodel::LIM_ID[k]];
         for (int k = fmodel::ACT_ADR[d]; k < fmodel::ACT_ADR[d + 1]; ++k) actuator += s.actuator[fmodel::ACT_ID[k]];
-        const float damper = -a.dof_damping[d] * a.qvel[i];
+        // (a product rounded on its own, not fused into the total: the same total with OBS or without)
+        const float damper = __fmul_rn(-a.dof_damping[d], a.qvel[i]);
         const float spring = s.spring[d], muscle = s.muscle[d];
-        a.ufrc_spring[i] = spring;
-        a.ufrc_damper[i] = damper;
-        a.ufrc_limit[i] = limit;
-        a.ufrc_actuator[i] = actuator;
-        a.ufrc_muscle[i] = muscle;
+        if constexpr (OBS) {
+            a.ufrc_spring[i] = spring;
+            a.ufrc_damper[i] = damper;
+            a.ufrc_limit[i] = limit;
+            a.ufrc_actuator[i] = actuator;
+            a.ufrc_muscle[i] = muscle;
+        }
         a.ufrc_total[i] = a.ufrc_applied[i] + muscle + actuator + limit + spring + damper;
     }
 
@@ -388,27 +393,27 @@ __device__ inline void forces_world(const FrcArgs& a, int w, int lane, FrcShared
         const int b = lane + 32 * j;
         if (b >= fmodel::NB) continue;
         const int i = w * fmodel::NB + b;
-        spatial_vector grav;
+        spatial_vector grav;  // (gravity as the ground's acceleration without explicit gravity: world_acceleration)
         if (flags & FRC_EXPLICIT_GRAVITY) {  // forces._gravity (math.apply_force_to_body_point)
-            vec3 frc = wp::mul(a.body_mass[b], gravity);
+            const float mass = a.body_mass[b];  // (the products rounded on their own: see damper)
+            vec3 frc(__fmul_rn(mass, gravity[0]), __fmul_rn(mass, gravity[1]), __fmul_rn(mass, gravity[2]));
             vec3 trq = wp::cross(wp::quat_rotate(wp::transform_get_rotation(X_GB[b]), a.body_mass_center[b]), frc);
             grav = spatial_vector(trq, frc);
-            a.body_F_gravity[i] = grav;
-        } else {  // gravity as the ground's acceleration (acceleration.world_acceleration)
-            grav = spatial_vector();
-            a.body_F_gravity[i] = grav;
         }
-        a.body_F_contact[i] = contact[j];
+        if constexpr (OBS) {
+            a.body_F_gravity[i] = grav;
+            a.body_F_contact[i] = contact[j];
+        }
         if constexpr (fmodel::IMPLICIT_FRICTION_DAMPING) a.body_C_contact[i] = damping_matrix(damping[j]);
         a.body_F[i] = wp::add(wp::add(wp::add(grav, contact[j]), a.body_F_muscle[i]), a.body_F_applied[i]);
     }
 }
 
-__device__ inline void forces_kernel(const FrcArgs& a, int nworld, vec3 gravity, int flags) {
+template <bool OBS> __device__ inline void forces_kernel(const FrcArgs& a, int nworld, vec3 gravity, int flags) {
     __shared__ __align__(16) unsigned char storage[sizeof(FrcShared) * fmodel::WPB];
     const int w = blockIdx.x * fmodel::WPB + threadIdx.x / 32;
     if (w >= nworld || a.integration_done[w]) return;  // uniform per warp
-    forces_world(a, w, threadIdx.x % 32, reinterpret_cast<FrcShared*>(storage)[threadIdx.x / 32], gravity, flags);
+    forces_world<OBS>(a, w, threadIdx.x % 32, reinterpret_cast<FrcShared*>(storage)[threadIdx.x / 32], gravity, flags);
 }
 
 }  // namespace bolt

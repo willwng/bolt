@@ -55,7 +55,11 @@ BOLT_STAGE(mmodel) bolt_muscles_obs(const __grid_constant__ bolt::MusArgs a, int
 }
 BOLT_STAGE(fmodel) bolt_forces(const __grid_constant__ bolt::FrcArgs a, int n, float gx, float gy, float gz,
                                int flags) {
-    bolt::forces_kernel(a, n, wp::vec3(gx, gy, gz), flags);
+    bolt::forces_kernel<true>(a, n, wp::vec3(gx, gy, gz), flags);
+}
+BOLT_STAGE(fmodel) bolt_forces_dyn(const __grid_constant__ bolt::FrcArgs a, int n, float gx, float gy, float gz,
+                                   int flags) {
+    bolt::forces_kernel<false>(a, n, wp::vec3(gx, gy, gz), flags);
 }
 #define BOLT_ATTEMPT_PRE(name, parts)                                                                              \\
     extern "C" __global__ void __launch_bounds__(128) name(const __grid_constant__ bolt::IntArgs a,                \\
@@ -131,7 +135,8 @@ class FusedPipeline:
         self._muscles = {(True, True): module.kernel("bolt_muscles", stage),
                          (True, False): module.kernel("bolt_muscles_dyn", stage),
                          (False, True): module.kernel("bolt_muscles_obs", stage)}
-        self._forces = module.kernel("bolt_forces", (ARG_STRUCT, ARG_INT) + (ARG_FLOAT,) * 3 + (ARG_INT,))
+        frc = (ARG_STRUCT, ARG_INT) + (ARG_FLOAT,) * 3 + (ARG_INT,)
+        self._forces = {True: module.kernel("bolt_forces", frc), False: module.kernel("bolt_forces_dyn", frc)}
         # The accelerations depend on the step with implicit damping (baked into the dynamics): attempt_pre is split
         # around the dynamics of the full step and of the first half step
         self.implicit = self.skeleton.implicit_damping or self.skeleton.implicit_friction_damping
@@ -174,12 +179,16 @@ class FusedPipeline:
         self._launch(self._muscles[(dynamics, observations)], self.muscle.worlds_per_block, d,
                      args.pack(args.MUS, m, d), d.nworld)
 
-    def forces(self, m, d):
-        """ realize_forces after the muscles, with the collision pipeline's contacts """
+    def forces(self, m, d, observations: bool = True):
+        """
+        realize_forces after the muscles, with the collision pipeline's contacts. observations=False: only the totals
+        and state derivatives the dynamics and the integrator read, not the force parts (body_F_gravity,
+        body_F_contact, ufrc_spring, ufrc_damper, ufrc_limit, ufrc_actuator, ufrc_muscle)
+        """
         g = m.opt.gravity
         flags = (FRC_EXPLICIT_GRAVITY if m.opt.explicit_gravity else 0) | \
                 (FRC_LINEAR_STOP if m.opt.use_linear_stop else 0)
-        self._launch(self._forces, self.force.worlds_per_block, d, args.pack(args.FRC, m, d), d.nworld,
+        self._launch(self._forces[observations], self.force.worlds_per_block, d, args.pack(args.FRC, m, d), d.nworld,
                      float(g[0]), float(g[1]), float(g[2]), flags)
 
     def dynamics(self, m, d, observe: bool = True, implicit_step_scale: float = 1.0):
@@ -214,13 +223,14 @@ class FusedPipeline:
         """
         self.kinematics(m, d, observations=observe, project=project)
         self.muscles(m, d, dynamics=True, observations=observe)
-        self.forces(m, d)
+        self.forces(m, d, observations=observe)
         self.dynamics(m, d, observe if observe_dynamics is None else observe_dynamics, implicit_step_scale)
 
     def observe(self, m, d):
         """ Writes what fwd(observe=False) skipped, for the current (realized) state """
         self.kinematics(m, d)
         self.muscles(m, d, dynamics=False, observations=True)
+        self.forces(m, d)  # (the force parts)
         if not self.implicit:  # (with implicit damping, the attempts' last dynamics wrote them: see _attempt)
             self.dynamics(m, d)
         self._observe_world(m, d)
