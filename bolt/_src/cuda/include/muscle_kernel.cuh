@@ -1,12 +1,18 @@
 // The fused muscle kernel: one warp per world, WPB worlds per block. The block's lanes run over the function-path
-// muscles of its worlds (paths, moment arms), then each warp's lanes over its world's muscles (activation,
-// contraction), then over its coordinates (generalized muscle forces, summed in a fixed order instead of with
-// atomics). The world's coordinates and the path results stay in shared memory. Mirrors function_path.muscle_fn_path,
-// activation.activation_dynamics, contraction.contraction_dynamics and function_path.apply_muscle_force_fn.
+// muscles of its worlds (paths, moment arms), then each warp's lanes over its world's point paths (point_paths.cuh),
+// then over its muscles (activation, contraction), then over its point paths' sites and bodies (body forces) and over
+// its coordinates (generalized muscle forces), summed in fixed orders instead of with atomics. The world's
+// coordinates and the path results stay in shared memory. Mirrors function_path.muscle_fn_path,
+// point_path.muscle_point_path, activation.activation_dynamics, contraction.contraction_dynamics,
+// function_path.apply_muscle_force_fn and point_path.apply_muscle_force_pt, and with OBS the point paths' moment arms
+// of post.compute_muscle_moments.
 //
 // Include after the generated model header (namespace mmodel: NM, NQ, WPB, NFNE, ACTIVATION_DGF, the coordinate-sorted
-// force entries QF_ADR / QF_MUSCLE and the contraction order ORDER). The generated source then defines fn_paths().
+// force entries QF_ADR / QF_MUSCLE, the contraction order ORDER and the point path tables). The generated source then
+// defines fn_paths().
 #pragma once
+
+#include <type_traits>
 
 #include "muscles.cuh"
 
@@ -41,6 +47,16 @@ struct MusArgs {
     float* muscle_norm_fiber_length;
     float* muscle_norm_fiber_velocity;
     float* qfrc_muscle;
+    // Point paths: Data in, Model, Data out
+    const transform* mob_X_GB;
+    const spatial_vector* body_V_GB;
+    const spatial_vector* mob_H;  // (the moment arms)
+    const vec3* cst_fn_output;  // (moving points, couplers)
+    const vec3* site_offset;
+    const transform* site_moving_X_BF;
+    const wp::vec2* site_cond_range;
+    const float* coupler_scale;
+    spatial_vector* body_F_muscle;
 };
 
 struct MusShared {
@@ -61,6 +77,12 @@ struct MusInfoShared {
     FiberVelocityInfo vi[32];
     MuscleDynamicsInfo di[32];
 };
+
+}  // namespace bolt
+
+#include "point_paths.cuh"  // (on MusArgs and MusShared)
+
+namespace bolt {
 
 // Copies n consecutive structs from shared to global memory word by word, the warp's lanes over the words. skip: a
 // word index within the struct to leave as it is in global memory (-1: none)
@@ -97,14 +119,16 @@ __device__ inline void store_fn_path(const MusArgs& a, int w, MusShared& s, cons
 // warps share them: each lane evaluates one (world, muscle) of a group, so the groups of a few muscles fill warps too
 template <bool OBS> __device__ void fn_paths(const MusArgs& a, int w0, int warp, int lane, MusShared* sh);
 
-// DYN: the outputs the dynamics read (paths, activation and fiber derivatives, actuation) and the generalized forces
-// (qfrc_muscle). OBS: the observations only the user API and post-processing read (moment arms, the length,
-// velocity and dynamics infos, the force multipliers and parts). The integrators' substeps run DYN only, then one OBS
-// pass after the step writes the observations of its final state. The OBS pass leaves the dynamics outputs alone:
-// rerunning DYN would add the forces twice, and its rounding (another compilation of the same code, with other fused
-// multiply-adds) would make them differ from the ones the step used where the muscle curves are ill-conditioned
+// DYN: the outputs the dynamics read (paths, activation and fiber derivatives, actuation) and the muscle forces
+// (qfrc_muscle, and with point paths body_F_muscle). OBS: the observations only the user API and post-processing read
+// (moment arms, the length, velocity and dynamics infos, the force multipliers and parts). The integrators' substeps
+// run DYN only, then one OBS pass after the step writes the observations of its final state. The OBS pass leaves the
+// dynamics outputs alone: rerunning DYN would add the forces twice, and its rounding (another compilation of the same
+// code, with other fused multiply-adds) would make them differ from the ones the step used where the muscle curves are
+// ill-conditioned. pt: the point paths' forces; pt_obs (with OBS) aliases info
 template <bool DYN, bool OBS>
-__device__ inline void muscles_world(const MusArgs& a, int w, int lane, MusShared& s, MusInfoShared& info) {
+__device__ inline void muscles_world(const MusArgs& a, int w, int lane, MusShared& s, MusInfoShared& info,
+                                     PtShared& pt, PtObsShared& pt_obs) {
     // Activation and contraction dynamics, every muscle, 32 at a time: in id order with OBS (whose info staging copies
     // out 32 consecutive muscles), else in mmodel::ORDER, where the rigid tendons (no fiber velocity solve) come last,
     // so fewer rounds mix the two branches
@@ -172,10 +196,17 @@ __device__ inline void muscles_world(const MusArgs& a, int w, int lane, MusShare
         }
     }
 
-    // Generalized forces of the function-path muscles: q_force = sum of actuation * moment arm, over the muscles in
-    // id order (apply_muscle_force_fn adds them with atomics, skipping zeros). The function paths are its only
-    // contributions: assigned, so reset_forces needn't zero it. The entries are sorted by coordinate, so each lane's
-    // sum reads consecutive moment arms
+    // The point paths' forces on their sites, then on the bodies (body_F_muscle) and the moving points' coordinates
+    if constexpr (DYN && mmodel::NPT > 0) {
+        pt_site_forces<false>(a, w, lane, s, pt, nullptr);
+        __syncwarp();
+        pt_body_forces(a, w, lane, pt);
+    }
+
+    // Generalized forces: of the function-path muscles, q_force = sum of actuation * moment arm, over the muscles in
+    // id order (apply_muscle_force_fn adds them with atomics, skipping zeros), then of the moving points in their
+    // order. These are its only contributions: assigned, so reset_forces needn't zero it. The entries are sorted by
+    // coordinate, so each lane's sum reads consecutive moment arms
     if constexpr (DYN) {
         for (int q = lane; q < mmodel::NQ; q += 32) {
             float sum = 0.0f;
@@ -183,14 +214,32 @@ __device__ inline void muscles_world(const MusArgs& a, int w, int lane, MusShare
                 const float f = s.entry[k] * s.actuation[mmodel::QF_MUSCLE[k]];
                 if (f != 0.0f) sum += f;
             }
+            if constexpr (mmodel::NMOV > 0)
+                for (int k = mmodel::QM_ADR[q]; k < mmodel::QM_ADR[q + 1]; ++k) sum += pt.mov[mmodel::QM_ENTRY[k]];
             a.qfrc_muscle[w * mmodel::NQ + q] = sum;
         }
     }
+
+    // The point paths' moment arms, in the info staging's memory
+    if constexpr (OBS && mmodel::NPT > 0) {
+        __syncwarp();
+        pt_moment_arms(a, w, lane, s, pt, pt_obs);
+    }
 }
 
+// With OBS and point paths, a world's info staging, which the moment arms reuse once the contraction is done
+struct MusObsPtShared {
+    alignas(4) unsigned char bytes[sizeof(PtObsShared) > sizeof(MusInfoShared) ? sizeof(PtObsShared)
+                                                                               : sizeof(MusInfoShared)];
+};
+using MusObsShared = std::conditional_t<(mmodel::NPT > 0), MusObsPtShared, MusInfoShared>;
+
+// The block's shared memory: each world's MusShared, then with point paths its PtShared, then with OBS its info staging
 template <bool DYN, bool OBS> __device__ inline void muscles_kernel(const MusArgs& a, int nworld) {
-    constexpr int INFO = OBS ? sizeof(MusInfoShared) : 0;  // the info staging only with OBS
-    __shared__ __align__(16) unsigned char storage[(sizeof(MusShared) + INFO) * mmodel::WPB];
+    constexpr int PT = mmodel::NPT > 0 ? sizeof(PtShared) : 0;
+    constexpr int INFO = OBS ? sizeof(MusObsShared) : 0;
+    static_assert((sizeof(MusShared) + PT + INFO) * mmodel::WPB <= 48 * 1024, "muscle_spec's WPB: too much shared");
+    __shared__ __align__(16) unsigned char storage[(sizeof(MusShared) + PT + INFO) * mmodel::WPB];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int w0 = blockIdx.x * mmodel::WPB, w = w0 + warp;
     MusShared* sh = reinterpret_cast<MusShared*>(storage);
@@ -206,11 +255,15 @@ template <bool DYN, bool OBS> __device__ inline void muscles_kernel(const MusArg
     }
     __syncthreads();
     fn_paths<OBS>(a, w0, warp, lane, sh);
+    if constexpr (mmodel::NPT > 0)
+        if (active) pt_paths(a, w, lane, s);
     __syncthreads();
     if (!active) return;
-    // (without OBS, never dereferenced)
-    MusInfoShared* info = reinterpret_cast<MusInfoShared*>(storage + sizeof(MusShared) * mmodel::WPB) + warp;
-    muscles_world<DYN, OBS>(a, w, lane, s, *info);
+    // (without point paths or OBS, never dereferenced)
+    PtShared* pt = reinterpret_cast<PtShared*>(storage + sizeof(MusShared) * mmodel::WPB) + warp;
+    MusObsShared* info = reinterpret_cast<MusObsShared*>(storage + (sizeof(MusShared) + PT) * mmodel::WPB) + warp;
+    muscles_world<DYN, OBS>(a, w, lane, s, *reinterpret_cast<MusInfoShared*>(info), *pt,
+                            *reinterpret_cast<PtObsShared*>(info));
 }
 
 }  // namespace bolt

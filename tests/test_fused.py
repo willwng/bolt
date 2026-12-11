@@ -21,8 +21,8 @@ from bolt._src.kinematics import custom_joints
 from bolt._src.pipeline import forward
 from bolt._src.pipeline import step as step_mod
 from bolt.types import MobilizerType
-from models import FN_PATH_FILE, FN_PATH_MODEL, STANDING_PELVIS_HEIGHT, coupled_model, extra_bodies_model, \
-    joint_types_model, model_path, stateful_contact_model
+from models import FN_PATH_FILE, FN_PATH_MODEL, POINT_PATH_MODEL, STANDING_PELVIS_HEIGHT, coupled_model, \
+    extra_bodies_model, joint_types_model, mixed_path_file, model_path, stateful_contact_model
 
 N_WORLDS = 16
 # Relative to each field's largest magnitude. The fused kernels sum in other orders than the reference's atomics, and
@@ -43,7 +43,8 @@ KINEMATICS = ["cst_fn_output", "mob_scratch", "mob_X_FM", "mob_X_PB", "mob_X_GB"
               "body_COM_G", "body_Mk_G", "subtree_com", "subtree_mass", "qdot", "body_V_FM", "body_V_PB_G",
               "body_V_GB", "mob_HDot_FM", "mob_HDot", "body_VD_PB_G", "body_gyro_force", "mob_coriolis_acc",
               "body_total_coriolis_acc", "body_total_centrifugal_force"]
-MUSCLE_DYNAMICS = ["muscle_length", "muscle_velocity", "m_act_dot", "m_state_dot", "muscle_actuation", "qfrc_muscle"]
+MUSCLE_DYNAMICS = ["muscle_length", "muscle_velocity", "m_act_dot", "m_state_dot", "muscle_actuation", "qfrc_muscle",
+                   "body_F_muscle"]
 MUSCLE_OBSERVATIONS = ["muscle_moment_arm", "muscle_length_info", "muscle_velocity_info", "muscle_dynamics_info",
                        "muscle_passive_length_multiplier", "muscle_active_length_multiplier",
                        "muscle_active_velocity_multiplier", "muscle_actuation_active", "muscle_actuation_passive",
@@ -97,15 +98,22 @@ def _check_solve(m, res: np.ndarray, ref_residual: np.ndarray):
     assert (res <= 2.0 * np.maximum(ref_residual, tol)).all(), f"fiber velocity solve residual up to {res.max():.3g} N"
 
 
+# Coordinates _set_state spreads over a range instead: the point path model's knees, so that its conditional path
+# points are active in some worlds and not in others
+SPREAD_COORDINATES = {POINT_PATH_MODEL: {"knee_angle_r": (-2.0, 0.1), "knee_angle_l": (-2.0, 0.1)}}
+
+
 def _set_state(lr, seed: int):
     """ A random state with the contacts engaged, reset (equilibrated fibers, valid activations), then random speeds,
     excitations and activations """
     m, d = lr.model, lr.data
     rng = np.random.default_rng(seed)
     qpos = lr.data.qpos.numpy()
-    qpos[:, lr.qpos_id_lookup["pelvis_ty"]] = STANDING_PELVIS_HEIGHT[FN_PATH_MODEL] - 0.01
+    qpos[:, lr.qpos_id_lookup["pelvis_ty"]] = STANDING_PELVIS_HEIGHT[lr.test_model] - 0.01
     ids = [i for n, i in lr.qpos_id_lookup.items() if not n.startswith("pelvis")]
     qpos[:, ids] += 0.15 * rng.standard_normal((N_WORLDS, len(ids)))
+    for name, (lo, hi) in SPREAD_COORDINATES.get(lr.test_model, {}).items():
+        qpos[:, lr.qpos_id_lookup[name]] = rng.uniform(lo, hi, N_WORLDS)
     d.qpos.assign(qpos.astype(np.float32))
     d.world_reset.fill_(True)
     bolt.reset(m, d)
@@ -123,14 +131,17 @@ def _set_state(lr, seed: int):
 
 
 def _load(n_worlds: int = N_WORLDS, explicit_gravity: bool = True, path: str | None = None,
-          implicit: str | None = None, beam: bool = False):
+          implicit: str | None = None, beam: bool = False, name: str = FN_PATH_MODEL,
+          fn_file: str | None = FN_PATH_FILE):
     """
-    FN_PATH_MODEL, or the copy of it at path (stateful_contact_model, coupled_model, joint_types_model); implicit: an
-    m.opt option to turn on; beam: make the joint types model's gimbal of BEAM_JOINT_COORDINATE a beam (_make_beam)
+    The model name, or the copy of FN_PATH_MODEL at path (stateful_contact_model, coupled_model, joint_types_model),
+    with the function-based paths of fn_file (None: none); implicit: an m.opt option to turn on; beam: make the joint
+    types model's gimbal of BEAM_JOINT_COORDINATE a beam (_make_beam). lr.test_model: the model's name
     """
-    lr = bolt.load_model(model_path=path or model_path(FN_PATH_MODEL), n_worlds=n_worlds,
+    lr = bolt.load_model(model_path=path or model_path(name), n_worlds=n_worlds,
                          integrator=bolt.IntegratorType.EULER_ADAPTIVE, requires_visuals=False,
-                         muscle_fn_path=FN_PATH_FILE, fused=not beam)
+                         muscle_fn_path=fn_file, fused=not beam)
+    lr.test_model = name
     lr.model.opt.explicit_gravity = explicit_gravity
     if implicit:
         setattr(lr.model.opt, implicit, True)
@@ -164,6 +175,12 @@ def _check_extra_bodies(m):
 
 
 @pytest.fixture(scope="module")
+def mixed_fn_file(tmp_path_factory) -> str:
+    """ Function-based paths of some of FN_PATH_MODEL's muscles, its wrapping ones among them (mixed_path_file) """
+    return mixed_path_file(str(tmp_path_factory.mktemp("mixed_paths")))
+
+
+@pytest.fixture(scope="module")
 def joint_types_path(tmp_path_factory) -> str:
     """ FN_PATH_MODEL with gimbal, ellipsoid and universal joints (joint_types_model) """
     return joint_types_model(str(tmp_path_factory.mktemp("joint_types")))
@@ -192,7 +209,8 @@ def _make_beam(lr):
 def _case_args(case: str, request) -> dict:
     """
     _load's arguments for a test case: FN_PATH_MODEL, or its copy with stateful contacts, couplers, the other joint
-    types or more than 32 bodies (by the case's prefix)
+    types or more than 32 bodies, or the point path model, or FN_PATH_MODEL or its copy with couplers with point and
+    function paths (by the case's prefix)
     """
     if case.startswith("stateful-contacts"):
         return {"path": request.getfixturevalue("stateful_contacts_path")}
@@ -204,6 +222,12 @@ def _case_args(case: str, request) -> dict:
         return {"path": request.getfixturevalue("extra_bodies_couplers_path")}
     if case.startswith("extra-bodies"):
         return {"path": request.getfixturevalue("extra_bodies_path")}
+    if case.startswith("points"):
+        return {"name": POINT_PATH_MODEL, "fn_file": None}
+    if case.startswith("mixed-couplers"):
+        return {"path": request.getfixturevalue("couplers_path"), "fn_file": request.getfixturevalue("mixed_fn_file")}
+    if case.startswith("mixed"):
+        return {"fn_file": request.getfixturevalue("mixed_fn_file")}
     return {}
 
 
@@ -254,6 +278,16 @@ def _off_couplers(m, d, seed: int):
     assert np.abs(pos).min() > 1e-4 and np.abs(vel).min() > 1e-3, "the test needs the state off the couplers"
 
 
+def _warp_fwd(m, d, implicit_step_scale: float = 1.0, project: bool = False):
+    """
+    The Warp fwd, and the point paths' moment arms, which the fused observations write and Warp's compute_muscle_moments
+    (the function paths' are fwd's)
+    """
+    forward.fwd(m, d, implicit_step_scale, project=project)
+    if m.muscle_pt_group.size:
+        bolt.compute_muscle_moments(m, d)
+
+
 def _realized(lr, outputs: list[str], implicit_step_scale: float = 1.0, project: bool = False):
     """
     Realizes state 1 by the Warp fwd, then sets outputs to state 2's values. Returns the reference: state 1's Data
@@ -264,13 +298,13 @@ def _realized(lr, outputs: list[str], implicit_step_scale: float = 1.0, project:
     m, d = lr.model, lr.data
     m.opt.fused = False
     _set_state(lr, seed=2)
-    forward.fwd(m, d, implicit_step_scale)
+    _warp_fwd(m, d, implicit_step_scale)
     other = {f: getattr(d, f).numpy().copy() for f in outputs}
     _set_state(lr, seed=1)
     if project:
         _off_couplers(m, d, seed=1)
     unprojected = {f: getattr(d, f).numpy().copy() for f in ("qpos", "qvel")}
-    forward.fwd(m, d, implicit_step_scale, project=project)
+    _warp_fwd(m, d, implicit_step_scale, project=project)
     ref = {f: _flat(getattr(d, f)) for f in outputs + ["qpos", "qvel", "nacon"]}
     residual = _residual(m, d.muscle_dynamics_info)
     if m.nstlcontact:
@@ -295,11 +329,31 @@ def test_kinematics(case, request):
     _check(d, ref, KINEMATICS)
 
 
-def test_muscles():
-    lr = _load()
+def _check_point_path_features(m, ref: dict):
+    """
+    The point path model's state (ref, a _realized reference) exercises its conditional path points, some of them active
+    in some worlds only, and its moving points: they pull on their coordinates (qfrc_muscle's only contributions
+    without function paths) in every world
+    """
+    cond, ranges = m.site_cond_qposadr.numpy(), m.site_cond_range.numpy()
+    sites = np.flatnonzero(cond >= 0)
+    q = ref["qpos"][:, cond[sites]]
+    active = (q >= ranges[sites, 0] - 1e-5) & (q <= ranges[sites, 1] + 1e-5)
+    assert (active.any(axis=0) & ~active.all(axis=0)).sum() >= 4, "the test needs conditional points turning on and off"
+    moving = m.site_moving_qposadr.numpy()
+    coordinates = np.unique(moving[moving[:, 0] >= 0])
+    assert coordinates.size and np.abs(ref["qfrc_muscle"][:, coordinates]).min() > 1.0, "the moving points must pull"
+
+
+@pytest.mark.parametrize("case", ["model", "points", "mixed", "mixed-couplers"])
+def test_muscles(case, request):
+    """ points, mixed: the point path model, and FN_PATH_MODEL with point and function paths """
+    lr = _load(**_case_args(case, request))
     m, d = lr.model, lr.data
     fields = MUSCLE_DYNAMICS + MUSCLE_OBSERVATIONS
     ref, ref_residual = _realized(lr, fields)
+    if case == "points":
+        _check_point_path_features(m, ref)
     pipeline.get(m, d).muscles(m, d)
     _check(d, ref, fields)
     _check_solve(m, _residual(m, d.muscle_dynamics_info), ref_residual)
@@ -328,9 +382,10 @@ def test_muscles_at_minimum_fiber_length():
     _check(d, ref, fields)
 
 
-def test_muscle_passes_write_their_outputs_only():
+@pytest.mark.parametrize("case", ["model", "points"])
+def test_muscle_passes_write_their_outputs_only(case, request):
     """ The substeps' pass writes the dynamics outputs only, the observation pass the observations only """
-    lr = _load()
+    lr = _load(**_case_args(case, request))
     m, d = lr.model, lr.data
     fields = MUSCLE_DYNAMICS + MUSCLE_OBSERVATIONS
     ref, _ = _realized(lr, fields)
@@ -343,7 +398,7 @@ def test_muscle_passes_write_their_outputs_only():
     _check(d, ref, fields)
 
 
-@pytest.mark.parametrize("case", ["model", "extra-bodies"])
+@pytest.mark.parametrize("case", ["model", "extra-bodies", "points"])
 @pytest.mark.parametrize("explicit_gravity", [True, False], ids=["gravity-force", "gravity-acceleration"])
 def test_forces(explicit_gravity, case, request):
     lr = _load(explicit_gravity=explicit_gravity, **_case_args(case, request))
@@ -352,6 +407,24 @@ def test_forces(explicit_gravity, case, request):
     assert int(d.nacon.numpy()[0]) > 0 and np.abs(ref["body_F_contact"]).max() > 0.0, "the test needs contacts"
     pipeline.get(m, d).forces(m, d)
     _check(d, ref, FORCES)
+
+
+@pytest.mark.parametrize("case", ["points", "mixed", "mixed-couplers"])
+def test_muscle_forces(case, request):
+    """
+    The muscles' forces through the force stage: the substeps' muscle pass, then the forces, from the muscle forces
+    (body_F_muscle, qfrc_muscle) of another state: the point paths' on the bodies and on the moving points' coordinates,
+    and the function paths', in mobility space (ufrc_muscle) and in the totals
+    """
+    lr = _load(**_case_args(case, request))
+    m, d = lr.model, lr.data
+    fields = ["body_F_muscle", "qfrc_muscle"] + FORCES
+    ref, _ = _realized(lr, fields)
+    assert np.abs(ref["body_F_muscle"]).max() > 1.0 and np.abs(ref["ufrc_muscle"]).max() > 1.0
+    stages = pipeline.get(m, d)
+    stages.muscles(m, d, dynamics=True, observations=False)
+    stages.forces(m, d)
+    _check(d, ref, fields)
 
 
 def test_forces_stateful_contacts(stateful_contacts_path):
@@ -464,9 +537,10 @@ def test_dynamics_couplers_fast(couplers_path):
     assert _acceleration_residual(m, d).max() < 1e-3
 
 
-def test_stages_skip_done_worlds():
+@pytest.mark.parametrize("case", ["model", "points"])
+def test_stages_skip_done_worlds(case, request):
     """ The worlds done integrating keep their values """
-    lr = _load()
+    lr = _load(**_case_args(case, request))
     m, d = lr.model, lr.data
     fields = KINEMATICS + MUSCLE_DYNAMICS + MUSCLE_OBSERVATIONS + FORCES + DYNAMICS
     _set_state(lr, seed=4)
@@ -486,9 +560,13 @@ def test_stages_skip_done_worlds():
 # --- the pipeline ---
 
 @pytest.mark.parametrize("case", ["model", "stateful-contacts", "couplers", "couplers-projected", "joint-types",
-                                  "extra-bodies", "extra-bodies-couplers-projected"])
+                                  "extra-bodies", "extra-bodies-couplers-projected", "points", "mixed",
+                                  "mixed-couplers", "mixed-couplers-projected"])
 def test_fwd_matches_warp(case, request):
-    """ ...-projected: from a state off the couplers, fwd(project=True) """
+    """
+    ...-projected: from a state off the couplers, fwd(project=True). points, mixed: the point path model, FN_PATH_MODEL
+    with point and function paths
+    """
     stateful, project = case == "stateful-contacts", case.endswith("couplers-projected")
     lr = _load(**_case_args(case, request))
     m, d = lr.model, lr.data
@@ -502,7 +580,7 @@ def test_fwd_matches_warp(case, request):
 
 
 def test_unsupported_models_raise():
-    with pytest.raises(ValueError, match="point or wrapping muscle paths"):
+    with pytest.raises(ValueError, match="wrapping muscle paths"):
         bolt.load_model(model_path=model_path(FN_PATH_MODEL), n_worlds=2, integrator=bolt.IntegratorType.EULER_ADAPTIVE,
                         requires_visuals=False, fused=True)
     with pytest.raises(ValueError, match="only EULER_ADAPTIVE"):
@@ -545,7 +623,7 @@ def _step_model(implicit: str | None = None, **load_args):
     m, d = lr.model, lr.data
     rng = np.random.default_rng(3)
     q = d.qpos.numpy()
-    q[:, lr.qpos_id_lookup["pelvis_ty"]] = STANDING_PELVIS_HEIGHT[FN_PATH_MODEL]
+    q[:, lr.qpos_id_lookup["pelvis_ty"]] = STANDING_PELVIS_HEIGHT[lr.test_model]
     ids = [i for n, i in lr.qpos_id_lookup.items() if not n.startswith("pelvis")]
     q[:, ids] += 0.05 * rng.standard_normal((STEP_WORLDS, len(ids)))
     d.qpos.assign(q.astype(np.float32))
@@ -568,9 +646,10 @@ def _steps(m, d, fused: bool, n: int = 1, dt: float = 0.01) -> dict:
 
 # Each case on its own: the model, the model with stateful contacts, each implicit damping option, the model with
 # couplers, alone and with implicit damping, with the other joint types, and with more than 32 bodies, alone and with
-# couplers
+# couplers; the point path model, and the model with point and function paths, alone and with couplers
 STEP_CASES = ["model", "stateful-contacts"] + IMPLICIT + ["couplers", "couplers-implicit_damping", "joint-types",
-                                                          "extra-bodies", "extra-bodies-couplers"]
+                                                          "extra-bodies", "extra-bodies-couplers", "points", "mixed",
+                                                          "mixed-couplers"]
 
 
 def _check_on_couplers(m, d, s0: dict):
@@ -678,7 +757,8 @@ def test_step_many_steps(implicit):
     assert abs(counts[True] / counts[False] - 1.0) < 0.05
 
 
-@pytest.mark.parametrize("case", ["model", "stateful-contacts", "couplers", "joint-types", "extra-bodies"])
+@pytest.mark.parametrize("case", ["model", "stateful-contacts", "couplers", "joint-types", "extra-bodies", "points",
+                                  "mixed-couplers"])
 def test_step_leaves_state_realized(case, request):
     """
     The step's derivatives and observations are those of a Warp fwd of its final state (the observations by the
@@ -692,7 +772,7 @@ def test_step_leaves_state_realized(case, request):
     stepped = {f: _flat(getattr(d, f)) for f in fields}
     stepped_residual = _residual(m, d.muscle_dynamics_info)
     m.opt.fused = False
-    forward.fwd(m, d)
+    _warp_fwd(m, d)
     for f in fields:
         x = _flat(getattr(d, f))
         err = np.abs(stepped[f] - x).max() / max(np.abs(x).max(), 1e-12)
@@ -702,7 +782,7 @@ def test_step_leaves_state_realized(case, request):
     _check_solve(m, stepped_residual, _residual(m, d.muscle_dynamics_info))
 
 
-@pytest.mark.parametrize("case", ["model", "couplers"])
+@pytest.mark.parametrize("case", ["model", "couplers", "points", "mixed"])
 def test_step_in_graph(case, request):
     """ The fused step captures into a CUDA graph (its capture_while loop included) and replays like eager steps """
     m, d = _step_model(**_case_args(case, request))

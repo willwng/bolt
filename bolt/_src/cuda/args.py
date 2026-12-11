@@ -39,6 +39,9 @@ MUS = [
     ("d", "muscle_passive_length_multiplier"), ("d", "muscle_active_length_multiplier"),
     ("d", "muscle_active_velocity_multiplier"), ("d", "muscle_actuation_active"), ("d", "muscle_actuation_passive"),
     ("d", "muscle_norm_fiber_length"), ("d", "muscle_norm_fiber_velocity"), ("d", "qfrc_muscle"),
+    ("d", "mob_X_GB"), ("d", "body_V_GB"), ("d", "mob_H"), ("d", "cst_fn_output"),
+    ("m", "site_offset"), ("m", "site_moving_X_BF"), ("m", "site_cond_range"), ("m", "coupler_scale"),
+    ("d", "body_F_muscle"),
 ]
 
 # bolt::FrcArgs (include/force_kernel.cuh)

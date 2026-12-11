@@ -10,7 +10,7 @@
 // TYPE, QADR, DADR, NDOF, CST, FREE_ON_GROUND, children lists (ABA: the Model's body_children; SUB: by parent id,
 // including the roots under ground), the function counts, the set of mobilizer types MOB_TYPES, and the coordinate
 // couplers' (NCPL, their functions the last NCPL) coordinates' and dofs' addresses CPL_INDEP_Q, CPL_INDEP_D, CPL_DEP_Q,
-// CPL_DEP_D.
+// CPL_DEP_D, and the number of moving path point functions the substeps write (NMOVFN, before the couplers').
 #pragma once
 
 #include <type_traits>
@@ -192,13 +192,16 @@ struct DynShared {
 };
 
 // Evaluates every function (custom joints, moving sites, couplers), lanes strided over each kind, keeping the
-// custom-joint ones in shared memory and writing the couplers' (the projection and the dynamics read them) and, if
-// OBS, all the others to cst_fn_output. custom_joints.evaluate_cst_functions
+// custom-joint ones in shared memory and writing the couplers' (the projection and the dynamics read them), the
+// moving path points' if the point paths have any (the muscles read them) and, if OBS, all the others to
+// cst_fn_output. custom_joints.evaluate_cst_functions
 template <bool OBS> __device__ inline void eval_functions(const KinArgs& a, int w, int lane, KinShared& s) {
     const float* q = a.qpos + w * model::NQ;
     vec3* out = a.cst_fn_output + w * model::NFN;
     auto put = [&](int fid, const vec3& v) {
-        if (OBS || (model::NCPL > 0 && fid >= model::NFN - model::NCPL)) out[fid] = v;
+        if (OBS || (model::NCPL > 0 && fid >= model::NFN - model::NCPL) ||
+            (model::NMOVFN > 0 && fid >= model::NFN - model::NCPL - model::NMOVFN))
+            out[fid] = v;
         if (fid < model::NCST * 6) s.fn[fid] = v;
     };
     for (int i = lane; i < model::NLINFN; i += 32) {
@@ -592,9 +595,10 @@ __device__ inline void kin_world(const KinArgs& a, int w, int lane, KinShared& s
     kin_velocity<OBS>(a, w, lane, s, bps);
 }
 
-// OBS: every output. Otherwise (the substeps) only what the later stages read: qdot (muscles), mob_X_GB and
-// body_V_GB (forces), mob_H, mob_phi, body_Mk_G, mob_coriolis_acc, body_gyro_force and the couplers' cst_fn_output
-// (dynamics). PROJECT: first projects qpos and qvel onto the coordinate couplers (kin_position)
+// OBS: every output. Otherwise (the substeps) only what the later stages read: qdot, mob_X_GB, body_V_GB and the
+// moving path points' cst_fn_output (muscles), mob_X_GB and body_V_GB (forces), mob_H, mob_phi, body_Mk_G,
+// mob_coriolis_acc, body_gyro_force and the couplers' cst_fn_output (dynamics). PROJECT: first projects qpos and qvel
+// onto the coordinate couplers (kin_position)
 template <bool OBS, bool PROJECT = false> __device__ inline void kin_kernel(const KinArgs& a, int nworld) {
     // Raw storage: the Warp types have constructors, which __shared__ variables can't run
     static_assert(sizeof(KinShared) * model::WPB <= 48 * 1024, "skeleton_spec's WPB: too much shared memory");

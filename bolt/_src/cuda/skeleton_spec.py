@@ -55,6 +55,9 @@ class SkeletonSpec:
     coupler_indep_dof: tuple
     coupler_dep_qpos: tuple
     coupler_dep_dof: tuple
+    # The moving path points' location functions (before the couplers'), which the point paths read in the substeps
+    # too: 0 without moving points on point paths
+    nmovingfn: int
     worlds_per_block: int
 
     def key(self) -> str:
@@ -111,6 +114,10 @@ def spec_from_model(m, d) -> SkeletonSpec:
 
     free_on_ground = [bool(parent[b] == 0 and mob_type[b] == MobilizerType.FREE and b > 0) for b in range(nb)]
 
+    moving = m.site_moving_fnadr.numpy()[:, 0] >= 0
+    adr, num = m.muscle_pts_adr.numpy(), m.muscle_pts_num.numpy()
+    pt_moving = any(moving[adr[i]:adr[i] + num[i]].any() for i in m.muscle_pt_group.numpy())
+
     return SkeletonSpec(
         nbody=nb, nq=m.nq, nv=m.nv, nfunctions=m.nfunctions, ncst=m.njnts_cst,
         nlinearfn=m.nlinearfn, nconstfn=m.nconstfn, npolyfn=m.npolyfn, nsplinefn=m.nsplinefn,
@@ -134,6 +141,7 @@ def spec_from_model(m, d) -> SkeletonSpec:
         coupler_indep_dof=_ints(m.coupler_indep_dofadr, m.ncoupler),
         coupler_dep_qpos=_ints(m.coupler_dep_qposadr, m.ncoupler),
         coupler_dep_dof=_ints(m.coupler_dep_dofadr, m.ncoupler),
+        nmovingfn=3 * int(moving.sum()) if pt_moving else 0,
         worlds_per_block=max(1, min(WORLDS_PER_BLOCK,
                                     SHARED_BUDGET // _shared_bytes(nb, m.nv, m.njnts_cst, m.ncoupler))),
     )
@@ -183,7 +191,7 @@ def generate_source(spec: SkeletonSpec) -> str:
         f"constexpr bool GROUND_SELF_PARENT = {_bool(s.ground_self_parent)};",
         f"constexpr bool IMPLICIT_DAMPING = {_bool(s.implicit_damping)}, "
         f"IMPLICIT_FRICTION_DAMPING = {_bool(s.implicit_friction_damping)};",
-        f"constexpr int NCPL = {s.ncoupler};",
+        f"constexpr int NCPL = {s.ncoupler}, NMOVFN = {s.nmovingfn};",
         f"constexpr int LEV_OFF[{len(s.lev_off)}] = {{{', '.join(map(str, s.lev_off))}}};",
         _arr("int", "LEVEL", [next(l for l in range(len(s.lev_off) - 1) if s.lev_off[l] <= b < s.lev_off[l + 1])
                               for b in range(s.nbody)]),

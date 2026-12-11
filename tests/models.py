@@ -20,6 +20,9 @@ MODEL_NAMES = ["example_model", "example_model2", "hamner_model"]
 FN_PATH_MODEL = "example_model"
 FN_PATH_FILE = os.path.join(MODELS_DIR, "example_model_fn.xml")
 
+# A model with point paths only, conditional and moving path points among them (no function or wrapping paths)
+POINT_PATH_MODEL = "hamner_model"
+
 # Pelvis height at which each model stands with its contacts engaged by ~5 mm
 STANDING_PELVIS_HEIGHT = {"example_model": 1.033, "example_model2": 0.915, "hamner_model": 0.973}
 
@@ -190,6 +193,34 @@ def extra_bodies_model(out_dir: str, base: str | None = None) -> str:
         text = text[:end] + extra + "\n            " + text[end:]
     out_path = os.path.join(out_dir, f"{os.path.splitext(os.path.basename(base or model_path(FN_PATH_MODEL)))[0]}"
                                      "_extra_bodies.osim")
+    with open(out_path, "w") as f:
+        f.write(text)
+    return out_path
+
+
+def _muscles(text: str) -> list[tuple[str, str]]:
+    """ The (name, element) of the muscles in an .osim's text, in order """
+    return [(mt.group(2), mt.group(0)) for mt in re.finditer(r'<(\w+Muscle) name="([^"]+)">.*?</\1>', text, re.S)]
+
+
+def mixed_path_file(out_dir: str) -> str:
+    """
+    Writes a copy of FN_PATH_FILE with only the function-based paths of FN_PATH_MODEL's wrapping muscles (with
+    Scholz2015GeometryPath obstacles) and of every other one of its other muscles: with it, FN_PATH_MODEL (or a copy of
+    it) has function and point paths, and no wrapping ones. Returns the path
+    """
+    with open(model_path(FN_PATH_MODEL)) as f:
+        muscles = _muscles(f.read())
+    wrapping = {name for name, element in muscles if "<Scholz2015GeometryPathObstacle" in element}
+    keep = wrapping | set([name for name, _ in muscles if name not in wrapping][::2])
+    with open(FN_PATH_FILE) as f:
+        text = f.read()
+    paths = list(re.finditer(r'\s*<FunctionBasedPath name="/forceset/([^"]+)">.*?</FunctionBasedPath>', text, re.S))
+    assert {mt.group(1) for mt in paths} == {name for name, _ in muscles}
+    for mt in reversed(paths):
+        if mt.group(1) not in keep:
+            text = text[:mt.start()] + text[mt.end():]
+    out_path = os.path.join(out_dir, f"{FN_PATH_MODEL}_mixed_fn.xml")
     with open(out_path, "w") as f:
         f.write(text)
     return out_path

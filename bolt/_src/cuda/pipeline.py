@@ -167,8 +167,9 @@ class FusedPipeline:
 
     def muscles(self, m, d, dynamics: bool = True, observations: bool = True):
         """
-        dynamics: the outputs the dynamics read, and the function-path muscles' generalized forces (qfrc_muscle).
-        observations: the outputs only the user API and post-processing read (moment arms, infos, force parts)
+        dynamics: the outputs the dynamics read, and the muscles' generalized and body forces (qfrc_muscle, and with
+        point paths body_F_muscle). observations: the outputs only the user API and post-processing read (moment arms,
+        the point paths' as compute_muscle_moments writes them; infos, force parts)
         """
         self._launch(self._muscles[(dynamics, observations)], self.muscle.worlds_per_block, d,
                      args.pack(args.MUS, m, d), d.nworld)
