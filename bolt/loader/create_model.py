@@ -415,6 +415,8 @@ def make_options(
         explicit_gravity=True,
         implicit_damping=False,
         implicit_friction_damping=False,
+        linearly_implicit_fibers=True,
+        richardson_extrapolation=False,
         visuals=requires_visuals,
         nbeam_visuals=nbeam_visuals,
 
