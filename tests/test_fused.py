@@ -437,6 +437,33 @@ def test_dynamics_couplers(implicit, couplers_path):
     assert _acceleration_residual(m, d).max() < 1e-3
 
 
+def test_dynamics_couplers_fast(couplers_path):
+    """
+    test_dynamics_couplers with the couplers' independent coordinates at 10 rad/s, where their bias b = scale f''
+    u_indep^2 moves the accelerations well past the tolerance (at the other tests' speeds it hardly does)
+    """
+    lr = _load(path=couplers_path)
+    m, d = lr.model, lr.data
+    m.opt.fused = False
+    _set_state(lr, seed=7)
+    rng = np.random.default_rng(7)
+    qvel = d.qvel.numpy()
+    indep = m.coupler_indep_dofadr.numpy()
+    qvel[:, indep] = 10.0 * rng.choice([-1.0, 1.0], size=(N_WORLDS, len(indep)))
+    d.qvel.assign(qvel)
+    forward.fwd(m, d)
+    fn = d.cst_fn_output.numpy()[:, m.coupler_fnadr.numpy()]
+    assert np.abs(m.coupler_scale.numpy() * fn[..., 2] * qvel[:, indep] ** 2).max() > 1.0, "the test needs a bias"
+    fields = ["qacc", "body_A_GB"]
+    ref = {f: _flat(getattr(d, f)) for f in fields}
+    m.opt.fused = True
+    d.qacc.zero_()
+    d.body_A_GB.zero_()
+    pipeline.get(m, d).dynamics(m, d)
+    _check(d, ref, fields)
+    assert _acceleration_residual(m, d).max() < 1e-3
+
+
 def test_stages_skip_done_worlds():
     """ The worlds done integrating keep their values """
     lr = _load()
