@@ -69,7 +69,7 @@ def calc_fiber_length(
         parallelogram_height = get_fiber_width(optimal_fiber_length, optimal_pennation_angle)
         fiber_length = wp.sqrt(parallelogram_height * parallelogram_height + fiber_length_AT * fiber_length_AT)
     else:
-        fiber_length = minimum_fiber_length_along_tendon
+        fiber_length = minimum_fiber_length  # as MuscleFixedWidthPennationModel::calcFiberLength
     return fiber_length
 
 
