@@ -45,7 +45,7 @@ class ForceSpec:
     lim_id: tuple
     act_adr: tuple  # nv + 1 offsets into act_id
     act_id: tuple
-    implicit_friction_damping: bool  # the ground contacts' friction damping matrices (body_C_contact)
+    implicit_friction_damping: bool  # the contacts' friction damping matrices (body_C_contact)
     worlds_per_block: int
 
     def key(self) -> str:

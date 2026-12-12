@@ -70,11 +70,12 @@ def _flat(a: wp.array | np.ndarray) -> np.ndarray:
     return x.reshape(x.shape[0], -1).astype(np.float64)
 
 
-def _check(d, ref: dict, fields: list[str], rows=slice(None)):
+def _check(d, ref: dict, fields: list[str], rows=slice(None), floor: dict | None = None):
+    """ Each field within its relative tolerance, or within floor[field] (_damping_sensitivity) if that is larger """
     for f in fields:
         x, r = _flat(getattr(d, f))[rows], ref[f][rows]
         err = np.abs(x - r).max() / max(np.abs(r).max(), 1e-12)
-        rtol = RTOL_FIBER_VELOCITY if f in FIBER_VELOCITY_FIELDS else RTOL
+        rtol = max(RTOL_FIBER_VELOCITY if f in FIBER_VELOCITY_FIELDS else RTOL, (floor or {}).get(f, 0.0))
         assert err < rtol, f"{f}: relative error {err:.2e}"
 
 
@@ -837,13 +838,53 @@ def _check_implicit_matters(lr, implicit: str, ref: dict):
     assert np.abs(explicit - ref["qacc"]).max() > 100.0 * RTOL * np.abs(ref["qacc"]).max()
 
 
+def _two_body_contacts(lr) -> set[tuple[str, str]]:
+    """ The pairs of bodies (by name) with a pushing contact between them, from the last collision """
+    m, d = lr.model, lr.data
+    n = int(d.nacon.numpy()[0])
+    names = {i: name for name, i in lr.body_id_lookup.items()}
+    body = m.geom_bodyid.numpy()[d.contact.geom.numpy()[:n]]
+    pushing = (d.contact.dist.numpy()[:n] < 0.0) & (body != 0).all(axis=1)
+    return {tuple(sorted((names[b1], names[b2]))) for b1, b2 in body[pushing]}
+
+
+def _damping_sensitivity(lr, ref: dict, fields: list[str], scale: float) -> dict:
+    """
+    With implicit friction damping, twice the relative change of the Warp dynamics' outputs when body_C_contact changes
+    by float32 roundings (1e-7, relative), as when its atomics sum a body's contacts in another order: how well the
+    reference itself is determined. The damping of the contacts between two moving bodies (each as if the other were
+    ground) makes a few worlds of the test state, with deep contacts between the thighs, ill-conditioned: there, such a
+    change moves qacc by up to 2.5e-5 of its largest value (measured), beyond RTOL. Leaves d as it was
+    """
+    m, d = lr.model, lr.data
+    touched = set(fields) | set(DYNAMICS) | {"body_C_contact"}
+    saved = {f: getattr(d, f).numpy().copy() for f in touched}
+    for f in fields:  # (the reference's inputs of the dynamics, which _realized replaced; not the structs)
+        if ref[f].size == saved[f].size:
+            getattr(d, f).assign(ref[f].reshape(saved[f].shape).astype(saved[f].dtype))
+    C = d.body_C_contact.numpy().astype(np.float64)
+    noise = np.random.default_rng(0).standard_normal(C.shape)
+    d.body_C_contact.assign((C * (1.0 + 1e-7 * noise)).astype(np.float32))
+    m.opt.fused = False
+    forward.implicit_accelerations(m, d, scale)
+    out = {f: 2.0 * np.abs(_flat(getattr(d, f)) - ref[f]).max() / max(np.abs(ref[f]).max(), 1e-12)
+           for f in fields if f in DYNAMICS}
+    _restore(d, saved)
+    m.opt.fused = True
+    return out
+
+
 def test_forces_implicit_friction_damping():
-    """ The ground contacts' damping matrices, summed per body """
+    """
+    The contacts' damping matrices, summed per body: the ground contacts' on their moving body, and the contacts
+    between two moving bodies (the two feet among them) on each of them
+    """
     lr = _load(implicit="implicit_friction_damping")
     m, d = lr.model, lr.data
     fields = FORCES + ["body_C_contact"]
     ref, _ = _realized(lr, fields)
-    assert np.abs(ref["body_C_contact"]).max() > 0.0, "the test needs ground contacts"
+    assert np.abs(ref["body_C_contact"]).max() > 0.0, "the test needs contacts"
+    assert ("calcn_l", "calcn_r") in _two_body_contacts(lr), "the test needs the feet touching each other"
     pipeline.get(m, d).forces(m, d)
     _check(d, ref, fields)
 
@@ -854,8 +895,9 @@ def test_dynamics_implicit(implicit, scale):
     lr = _load(implicit=implicit)
     m, d = lr.model, lr.data
     ref, _ = _realized(lr, DYNAMICS, implicit_step_scale=scale)
+    floor = _damping_sensitivity(lr, ref, DYNAMICS, scale) if implicit == "implicit_friction_damping" else None
     pipeline.get(m, d).dynamics(m, d, implicit_step_scale=scale)
-    _check(d, ref, DYNAMICS)
+    _check(d, ref, DYNAMICS, floor=floor)
     _check_implicit_matters(lr, implicit, ref)
 
 
@@ -866,8 +908,9 @@ def test_fwd_implicit(implicit, scale):
     m, d = lr.model, lr.data
     fields = KINEMATICS + MUSCLE_DYNAMICS + FORCES + DYNAMICS + WORLD_OBSERVATIONS + ["body_C_contact"]
     ref, _ = _realized(lr, fields, implicit_step_scale=scale)
+    floor = _damping_sensitivity(lr, ref, fields, scale) if implicit == "implicit_friction_damping" else None
     forward.fwd(m, d, implicit_step_scale=scale)
-    _check(d, ref, fields)
+    _check(d, ref, fields, floor=floor)
 
 
 def _last_step_sizes(m, d) -> np.ndarray:

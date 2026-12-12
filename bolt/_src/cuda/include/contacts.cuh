@@ -182,8 +182,9 @@ __device__ inline vec3 station_velocity(const transform& X_GB, const spatial_vec
     return wp::add(wp::spatial_bottom(V_GB), wp::cross(wp::spatial_top(V_GB), r));
 }
 
-// hunt_crossley._process_contacts_hc's implicit friction damping of a ground contact: the damping matrix C of the
-// friction force f_friction(v_t) at the contact point (its slope in the slip velocity), from the normal force f
+// hunt_crossley._process_contacts_hc's implicit friction damping of a contact: the damping matrix C of the friction
+// force f_friction(v_t) at the contact point (its slope in the slip velocity), from the normal force f. Along the slip,
+// the slope's magnitude: on the falling (Stribeck) branch, a zero damper would let a light body slip into sticking
 __device__ inline mat33 friction_damping(float f, float f_friction, const vec3& normal, const vec3& v_t, float v_slip,
                                          float us, float ud, float uv, float transition_velocity) {
     const mat33 T = wp::sub(wp::identity<3, float>(), wp::outer(normal, normal));
@@ -198,11 +199,11 @@ __device__ inline mat33 friction_damping(float f, float f_friction, const vec3& 
         slope -= f / transition_velocity * 4.0f * (us - ud) * vr * q * q;
     const vec3 t_hat = wp::div(v_t, v_slip);
     const mat33 along = wp::outer(t_hat, t_hat);
-    return wp::add(wp::mul(fmaxf(slope, 0.0f), along), wp::mul(f_friction / v_slip, wp::sub(T, along)));
+    return wp::add(wp::mul(fabsf(slope), along), wp::mul(f_friction / v_slip, wp::sub(T, along)));
 }
 
 // hunt_crossley._process_contacts_hc's force on body2 (body1 gets its opposite), or false when it doesn't push.
-// damping (a ground contact's, with implicit friction damping; else null): out, its friction_damping
+// damping (with implicit friction damping; else null): out, its friction_damping
 __device__ inline bool hunt_crossley(const Contact& c, float curvature, const wp::vec_t<5, float>& friction,
                                      float stiffness, float dissipation, float transition_velocity,
                                      const transform& X1, const spatial_vector& V1, const transform& X2,
