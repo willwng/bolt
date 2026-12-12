@@ -1,6 +1,7 @@
 """
 The fused kernels' arguments: each struct's fields as (owner, attribute), in the order of its C declaration, where
-owner is "m" (the Model), "d" (the Data) or "opt" (the Model's options). The kernels take the structs by value.
+owner is "m" (the Model), "d" (the Data), "opt" (the Model's options) or "p" (the FusedPipeline's own arrays). The
+kernels take the structs by value.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ MUS = [
     ("d", "mob_X_GB"), ("d", "body_V_GB"), ("d", "mob_H"), ("d", "cst_fn_output"),
     ("m", "site_offset"), ("m", "site_moving_X_BF"), ("m", "site_cond_range"), ("m", "coupler_scale"),
     ("d", "body_F_muscle"),
+    ("p", "fiber_step"),
 ]
 
 # bolt::FrcArgs (include/force_kernel.cuh)
@@ -78,17 +80,18 @@ INT = [
     ("d", "actual_step_size"), ("d", "error"), ("d", "integration_done"),
     ("m", "muscle_metadata"), ("m", "actuator_metadata"), ("opt", "qvel_weights"), ("opt", "z_weights"),
     ("m", "stl_contact"),
+    ("p", "fiber_step"),
 ]
 
 _STRUCTS: dict = {}
 
 
-def pack(fields: list[tuple[str, str]], m, d) -> ctypes.Structure:
-    """ The struct of the arrays' device pointers (0 for an empty array) """
+def pack(fields: list[tuple[str, str]], m, d, p=None) -> ctypes.Structure:
+    """ The struct of the arrays' device pointers (0 for an empty array). p: the FusedPipeline ("p" fields) """
     if id(fields) not in _STRUCTS:
         _STRUCTS[id(fields)] = type("Args", (ctypes.Structure,),
                                     {"_fields_": [(name, ctypes.c_void_p) for _, name in fields]})
-    owners = {"m": m, "d": d, "opt": m.opt}
+    owners = {"m": m, "d": d, "opt": m.opt, "p": p}
 
     def ptr(owner: str, name: str) -> int:
         a = getattr(owners[owner], name)

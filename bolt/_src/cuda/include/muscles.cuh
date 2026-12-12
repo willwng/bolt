@@ -1,6 +1,6 @@
 // Muscle activation and contraction of one muscle, mirroring bolt/_src/muscle/activation.py, contraction.py
-// (_contraction_dynamics_fused_kernel, _set_state), force_curves.py, pennation.py and curves/dgf.py, with the
-// operations in the same order (Python's x ** 2.0 is Warp's pow, so it is powf here too).
+// (_contraction_dynamics_fused_kernel, _set_state, fiber_state_jacobian_dgf), force_curves.py, pennation.py and
+// curves/dgf.py, with the operations in the same order (Python's x ** 2.0 is Warp's pow, so it is powf here too).
 // Contraction: ContractionType.DGF only (muscle_spec.check_supported).
 #pragma once
 
@@ -130,6 +130,19 @@ __device__ inline float active_force_length(float norm_fiber_length, float width
            gaussian_like(x, B12, B22, powf(B32 + B42 * x, 2.0f)) + gaussian_like(x, B13, B23, b33_2);
 }
 
+// calc_gaussian_like_curve_der
+__device__ inline float gaussian_like_derivative(float x, float b1, float b2, float b3, float b4) {
+    float w = b3 + b4 * x;
+    return b1 * expf(-(b2 - x) * (b2 - x) / (2.0f * w * w)) * (b2 - x) * (b3 + b2 * b4) / (w * w * w);
+}
+
+__device__ inline float active_force_length_derivative(float norm_fiber_length, float width_scale) {
+    float x = (norm_fiber_length - 1.0f) / width_scale + 1.0f;
+    return (gaussian_like_derivative(x, B11, B21, B31, B41) + gaussian_like_derivative(x, B12, B22, B32, B42) +
+            gaussian_like_derivative(x, B13, B23, B33, B43)) /
+           width_scale;
+}
+
 __device__ inline float force_velocity(float v) {
     float temp_v = D2 * v + D3;
     float sqrt_term = sqrtf(temp_v * temp_v + 1.0f);
@@ -153,6 +166,11 @@ __device__ inline float passive_force(float norm_fiber_length, float e0, float o
     return (expf(KPE * (norm_fiber_length - 1.0f) / e0) - offset) / denom;
 }
 
+// calc_passive_force_multiplier_derivative, from passive_force's value fpe (offset, denom: passive_force's)
+__device__ inline float passive_force_derivative(float fpe, float e0, float offset, float denom) {
+    return (KPE / e0) * (fpe + offset / denom);
+}
+
 __device__ inline float tendon_stiffness() {
     return logf((1.0f + C3) / C1) / (1.0f + TENDON_STRAIN_AT_ONE_NORM_FORCE - C2);
 }
@@ -160,6 +178,11 @@ __device__ inline float tendon_stiffness() {
 __device__ inline float tendon_force(float norm_tendon_length) {  // clamped
     float tmp = C1 * expf(tendon_stiffness() * (norm_tendon_length - C2)) - C3;
     return wp::clamp(tmp, M_MIN_NORM_TENDON_FORCE, M_MAX_NORM_TENDON_FORCE);
+}
+
+// calc_clamped_tendon_force_multiplier_derivative, from tendon_force's value fse: zero at the clamps
+__device__ inline float tendon_force_derivative(float fse) {
+    return fse <= M_MIN_NORM_TENDON_FORCE || fse >= M_MAX_NORM_TENDON_FORCE ? 0.0f : tendon_stiffness() * (fse + C3);
 }
 }  // namespace dgf
 
@@ -401,6 +424,63 @@ __device__ inline ContractionOut contraction(const MuscleParams& mm, float path_
     o.di.tendon_force = fse * mm.max_isometric_force;
     o.di.norm_tendon_force = fse;
     return o;
+}
+
+// --- the fiber state's derivatives for the adaptive Euler attempts ---
+
+// What the attempt kernels read of a compliant fiber's state derivative sdot besides its value, from the contraction
+// that computed it: J = d sdot / ds and sdot_t = d sdot / dt at fixed s (the linearly implicit fiber update), and
+// whether sdot has a kink there (Richardson extrapolation leaves the fiber out)
+struct FiberStep {
+    float jac, dot_t;
+    int kink;
+};
+static_assert(sizeof(FiberStep) == 12, "FiberStep layout (pipeline.py allocates 3 words per muscle)");
+
+// contraction.is_fiber_pinned
+__device__ inline bool fiber_pinned(const MuscleParams& mm, const ContractionOut& o) {
+    return o.li.norm_fiber_length <= mm.min_norm_fiber_length && o.vi.norm_fiber_velocity == 0.0f;
+}
+
+// x, opaque to the compiler: no expression of it merges with (or changes the fused multiply-adds of) the code that
+// computed it
+__device__ inline float opaque(float x) {
+    asm volatile("" : "+f"(x));
+    return x;
+}
+
+// contraction.fiber_state_jacobian_dgf: (J, sdot_t) of an elastic tendon's fiber. On opaque copies of the contraction's
+// outputs: else the compiler fuses some of the contraction's products differently, which moves where the fiber
+// velocity solve stops
+__device__ inline wp::vec2 fiber_state_jacobian(const MuscleParams& mm, const ContractionOut& o, float activation,
+                                                float activation_dot, float path_velocity) {
+    if (fiber_pinned(mm, o)) return wp::vec2(0.0f, 0.0f);
+    const float s = opaque(o.li.norm_fiber_length), v = opaque(o.vi.norm_fiber_velocity);
+    const float cphi = opaque(o.li.cos_pennation_angle), sphi = opaque(o.li.sin_pennation_angle);
+    const float fal = opaque(o.li.fiber_active_force_length_multiplier);
+    const float fpe = opaque(o.li.fiber_passive_force_length_multiplier);
+    const float fv = opaque(o.vi.fiber_force_velocity_multiplier), beta = mm.fiber_damping, a = opaque(activation);
+
+    const float dfal = dgf::active_force_length_derivative(s, mm.active_force_width_scale);
+    const float dfpe = dgf::passive_force_derivative(fpe, mm.strain_at_one_norm_force, mm.passive_offset,
+                                                     mm.passive_denom);
+    const float dfse = dgf::tendon_force_derivative(opaque(o.li.tendon_force_multiplier));
+    const float dfv = dgf::force_velocity_derivative(v);
+
+    float dphi = 0.0f, dscos = cphi;
+    if (s > mm.min_norm_fiber_length && sphi > 0.0f && cphi > BOLT_SIG_REAL) {
+        dphi = -(sphi / cphi) / s;
+        dscos = 1.0f / cphi;
+    }
+
+    const float F = a * fal * fv + fpe + beta * v;
+    const float Gv = (a * fal * dfv + beta) * cphi;
+    if (fabsf(Gv) < BOLT_SIG_REAL) return wp::vec2(0.0f, 0.0f);
+    const float dlt = -(mm.optimal_fiber_length / mm.tendon_slack_length) * dscos;
+    const float Gs = (a * dfal * fv + dfpe) * cphi - F * sphi * dphi - dfse * dlt;
+    const float GL = -dfse / mm.tendon_slack_length;
+    const float Ga = fal * fv * cphi;
+    return wp::vec2(-mm.v_max * Gs / Gv, -mm.v_max * (GL * path_velocity + Ga * activation_dot) / Gv);
 }
 
 }  // namespace bolt

@@ -18,9 +18,13 @@ from bolt._src.contact import stateful_contacts
 from bolt._src.cuda import pipeline
 from bolt._src.integrate import euler_adaptive
 from bolt._src.kinematics import custom_joints
+from bolt._src.muscle import contraction
 from bolt._src.pipeline import forward
 from bolt._src.pipeline import step as step_mod
+from bolt.types import FiberVelocityInfo
 from bolt.types import MobilizerType
+from bolt.types import MuscleLengthInfo
+from bolt.types import MuscleMetadata
 from models import FN_PATH_FILE, FN_PATH_MODEL, POINT_PATH_MODEL, STANDING_PELVIS_HEIGHT, coupled_model, \
     extra_bodies_model, joint_types_model, mixed_path_file, model_path, stateful_contact_model
 
@@ -381,6 +385,60 @@ def test_muscles_at_minimum_fiber_length():
     m.opt.fused = True
     pipeline.get(m, d).muscles(m, d)
     _check(d, ref, fields)
+
+
+@wp.kernel
+def _fiber_step(
+        muscle_metadata: wp.array(dtype=MuscleMetadata),
+        muscle_length_info: wp.array2d(dtype=MuscleLengthInfo),
+        muscle_velocity_info: wp.array2d(dtype=FiberVelocityInfo),
+        m_act: wp.array2d(dtype=float),
+        m_act_dot: wp.array2d(dtype=float),
+        muscle_velocity: wp.array2d(dtype=float),
+        out: wp.array2d(dtype=wp.vec2),
+):
+    """ What the fused muscle kernel writes as a fiber's bolt::FiberStep: J and sdot_t """
+    w, i = wp.tid()
+    out[w, i] = contraction.fiber_state_jacobian_dgf(muscle_metadata[i], muscle_length_info[w, i],
+                                                     muscle_velocity_info[w, i], m_act[w, i], m_act_dot[w, i],
+                                                     muscle_velocity[w, i])
+
+
+@pytest.mark.parametrize("case", ["model", "points"])
+def test_muscles_fiber_step(case, request):
+    """
+    The muscle kernel's dynamics pass writes each compliant fiber's J and sdot_t (the linearly implicit fiber update)
+    as the Warp functions compute them from the Warp fwd's muscle info: from the fiber velocity, so within
+    RTOL_FIBER_VELOCITY. A fifth of the fibers start at their minimum length, which stretches their tendons to the force
+    clamp (zero derivative), next to slack ones
+    """
+    lr = _load(**_case_args(case, request))
+    m, d = lr.model, lr.data
+    m.opt.fused = False
+    _set_state(lr, seed=1)
+    mm = m.muscle_metadata.numpy()
+    fiber = d.m_state.numpy()
+    short = (np.random.default_rng(1).uniform(size=fiber.shape) < 0.2) & ~mm["ignore_tendon_compliance"]
+    d.m_state.assign(np.where(short, mm["min_norm_fiber_length"], fiber).astype(np.float32))
+    _warp_fwd(m, d)
+    fse = d.muscle_length_info.numpy()["tendon_force_multiplier"]
+    assert (fse <= 1e-6).any() and (fse >= 5.0 - 1e-4).any(), "the test needs slack and clamped tendons"
+    expected = wp.zeros((d.nworld, m.nmuscle), dtype=wp.vec2)
+    wp.launch(_fiber_step, dim=(d.nworld, m.nmuscle),
+              inputs=[m.muscle_metadata, d.muscle_length_info, d.muscle_velocity_info, d.m_act, d.m_act_dot,
+                      d.muscle_velocity], outputs=[expected])
+    expected = expected.numpy().astype(np.float64)
+    m.opt.fused = True
+    p = pipeline.get(m, d)
+    p.fiber_step.zero_()
+    p.muscles(m, d, observations=False)
+    out = p.fiber_step.numpy()
+    elastic = ~m.muscle_metadata.numpy()["ignore_tendon_compliance"]
+    assert (np.abs(expected[..., 0][:, elastic]) > 100.0).any(), "the test needs stiff fibers"
+    for k, name in enumerate(("J", "sdot_t")):
+        x, r = out[..., k][:, elastic].astype(np.float64), expected[..., k][:, elastic]
+        err = np.abs(x - r).max() / np.abs(r).max()
+        assert err < RTOL_FIBER_VELOCITY, f"{name}: relative error {err:.2e}"
 
 
 @pytest.mark.parametrize("case", ["model", "points"])
@@ -822,6 +880,52 @@ def test_step_in_graph(case, request):
         wp.capture_launch(capture.graph)
     np.testing.assert_array_equal(d.time.numpy(), eager["time"])
     np.testing.assert_array_equal(d.qpos.numpy(), eager["qpos"])
+
+
+# --- the adaptive Euler options of the fiber states ---
+
+# The fiber states (normalized fiber lengths) after a step, absolute: measured within 7e-5 of integrate_adaptive's
+# (two runs of integrate_adaptive differ as much), while without the linearly implicit fiber update POINT_PATH_MODEL's
+# move by 0.1
+STEP_FIBER_ATOL = 1e-3
+
+
+def _check_step(out: dict, ref: dict):
+    """ A fused step against integrate_adaptive's: on time, attempt counts, coordinates and fiber states """
+    np.testing.assert_array_equal(out["time"], out["next_time"])
+    assert abs(out["attempts"].mean() / ref["attempts"].mean() - 1.0) < 0.02
+    err = np.abs(out["qpos"].astype(np.float64) - ref["qpos"]).max() / np.abs(ref["qpos"]).max()
+    assert err < 1e-3, f"qpos relative difference {err:.2e}"
+    err = np.abs(out["m_state"].astype(np.float64) - ref["m_state"]).max()
+    assert err < STEP_FIBER_ATOL, f"fiber state difference {err:.2e}"
+
+
+def _fiber_steps(m, d, fused: bool, s0: dict, **options) -> dict:
+    """ _steps from s0 with the options of m.opt set (rebuilding the fused kernels), and the fiber states """
+    _restore(d, s0)
+    for k, v in options.items():
+        setattr(m.opt, k, v)
+    bolt.reinitialize_model(m, d)
+    out = _steps(m, d, fused)
+    out["m_state"] = d.m_state.numpy().copy()
+    return out
+
+
+@pytest.mark.parametrize("case", ["model", "points"])
+def test_step_linearly_implicit_fibers(case, request):
+    """
+    With the stiff fibers' linearly implicit update (the default), a fused step is integrate_adaptive's, fiber states
+    included. On POINT_PATH_MODEL the update matters: without it, integrate_adaptive's fiber states differ (on
+    FN_PATH_MODEL's step, few fibers are stiff, and they move by 4e-4 to 4e-3 from one run to another)
+    """
+    m, d = _step_model(**_case_args(case, request))
+    assert m.opt.linearly_implicit_fibers
+    s0 = {f: getattr(d, f).numpy().copy() for f in STEP_STATE}
+    ref = _fiber_steps(m, d, False, s0)
+    _check_step(_fiber_steps(m, d, True, s0), ref)
+    if case == "points":
+        explicit = _fiber_steps(m, d, False, s0, linearly_implicit_fibers=False)
+        assert np.abs(explicit["m_state"] - ref["m_state"]).max() > 2.0 * STEP_FIBER_ATOL
 
 
 # --- implicit damping ---

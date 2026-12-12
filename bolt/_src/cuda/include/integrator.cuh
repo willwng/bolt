@@ -7,7 +7,9 @@
 // attempt_pre, or step_done after the last attempt, finishes it.
 // Mirrors integrate/euler_adaptive.py (attempt_adaptive_step), integrate/common.py (advance) and
 // integrate/adaptive_common.py (target time, error scales and norms, step size controller, restore, done). The
-// stateful contacts' states are saved and restored with the rest, but are not in the error norm.
+// stateful contacts' states are saved and restored with the rest, but are not in the error norm. With
+// imodel::LINEARLY_IMPLICIT_FIBERS, the stiff fibers take the linearly implicit update of
+// common._next_muscle_state_linearly_implicit, from the J and sdot_t the muscle kernel computed with sdot (FiberStep).
 //
 // Each lane keeps its share of the world's state in registers (LaneState): an attempt kernel reads the state, the
 // derivatives and the save slots once, and writes each of its results once.
@@ -51,6 +53,8 @@ struct IntArgs {
     const float* qvel_weights;
     const float* z_weights;
     const StatefulContact* stl_contact;
+    // The muscle kernel's (FiberStep: null when no option needs it)
+    const FiberStep* fiber_step;
 };
 
 // m.opt's step size controller and error norm
@@ -141,11 +145,13 @@ struct LaneState {
     float q[NSLOT][7], u[NSLOT][6];
 };
 
-// The derivatives matching a LaneState (udot: the mobilizers' dofs' accelerations)
+// The derivatives matching a LaneState (udot: the mobilizers' dofs' accelerations), and with the linearly implicit
+// fiber update, the fiber states' J and sdot_t (FiberStep)
 struct LaneDeriv {
     float qacc[slots(NV)], m_state_dot[slots(NM)], m_act_dot[slots(NM)], a_act_dot[slots(NA)];
     vec3 stl_dot[slots(NS)];  // the stateful contacts' (|p0 - p0_last|, p0)
     float udot[NSLOT][6];
+    float fiber_jac[slots(NM)], fiber_dot_t[slots(NM)];
 };
 
 // Where a world's state lives: the Data's arrays at world w, or a save slot
@@ -219,6 +225,15 @@ __device__ inline LaneDeriv load_deriv(const IntArgs& a, int w, int lane, const 
     for (int k = 0; k < NSLOT; ++k)
 #pragma unroll
         for (int i = 0; i < 6; ++i) dx.udot[k][i] = i < lm.nu[k] ? a.qacc[w * NV + lm.dadr[k] + i] : 0.0f;
+    if constexpr (imodel::LINEARLY_IMPLICIT_FIBERS) {
+        FiberStep f[slots(NM)];
+        load_slots<NM>(f, a.fiber_step + w * NM, lane);
+#pragma unroll
+        for (int k = 0; k < slots(NM); ++k) {
+            dx.fiber_jac[k] = f[k].jac;
+            dx.fiber_dot_t[k] = f[k].dot_t;
+        }
+    }
     return dx;
 }
 
@@ -247,15 +262,18 @@ __device__ inline float warp_reduce(float v, bool use_max) {
 __device__ inline float step_up(float x) { return x * x * x * (10.0f + x * (6.0f * x - 15.0f)); }
 
 // common.advance, symplectic: x + h dx for the activations, fiber states and velocities, the stateful contacts' new
-// states, then the positions from the new velocities (mobilizers.integrate), then the time
-__device__ inline LaneState advanced(const LaneModel& lm, const LaneState& x, const LaneDeriv& dx, float h) {
+// states, then the positions from the new velocities (mobilizers.integrate), then the time. With the linearly implicit
+// fiber update, the fibers stiff on a step of h_gate (h_gate |J| > 0.5) take s + h (sdot + h sdot_t) / (1 - h J)
+__device__ inline LaneState advanced(const LaneModel& lm, const LaneState& x, const LaneDeriv& dx, float h,
+                                     float h_gate) {
     LaneState y = x;
 #pragma unroll
     for (int k = 0; k < slots(NM); ++k) {
         y.m_act[k] = wp::clamp(x.m_act[k] + dx.m_act_dot[k] * h, lm.m_act_lo[k], lm.m_act_hi[k]);
-        y.m_state[k] = lm.rigid_tendon[k] ? 0.0f
-                                          : wp::clamp(x.m_state[k] + h * dx.m_state_dot[k], lm.fiber_lo[k],
-                                                      lm.fiber_hi[k]);
+        float sdot = dx.m_state_dot[k];
+        if constexpr (imodel::LINEARLY_IMPLICIT_FIBERS)
+            if (-h_gate * dx.fiber_jac[k] > 0.5f) sdot = (sdot + h * dx.fiber_dot_t[k]) / (1.0f - h * dx.fiber_jac[k]);
+        y.m_state[k] = lm.rigid_tendon[k] ? 0.0f : wp::clamp(x.m_state[k] + h * sdot, lm.fiber_lo[k], lm.fiber_hi[k]);
     }
 #pragma unroll
     for (int k = 0; k < slots(NA); ++k)
@@ -478,8 +496,8 @@ template <int PARTS> __device__ inline void attempt_pre(const IntArgs& a, int w,
         h = t1 - t0;
         store(slot_state(s.y0), lane, lm, y0);
     }
-    if (full) store(slot_state(s.y1), lane, lm, advanced(lm, y0, dy0, h));
-    if (half) store_with_activation_dot(a, w, lane, lm, advanced(lm, y0, dy0, 0.5f * h), excitation);
+    if (full) store(slot_state(s.y1), lane, lm, advanced(lm, y0, dy0, h, h));
+    if (half) store_with_activation_dot(a, w, lane, lm, advanced(lm, y0, dy0, 0.5f * h, 0.5f * h), excitation);
     if (target && lane == 0) {
         a.actual_step_size[w] = h;
         a.steps_attempted[w] += 1;
@@ -503,7 +521,7 @@ __device__ inline void attempt_post(const IntArgs& a, const IntOptions& o, int w
     const float h = s.h, t1 = s.t1, t_max = a.next_time[w], step_size = a.step_size[w];
     float prev_error = a.prev_error[w];
     bool accepted = a.step_accepted[w];
-    const LaneState x = advanced(lm, mid, dmid, 0.5f * h);
+    const LaneState x = advanced(lm, mid, dmid, 0.5f * h, 0.5f * h);
     const float error = o.use_inf_norm ? state_error<true>(lane, lm, wt, x, y1, y0)
                                        : state_error<false>(lane, lm, wt, x, y1, y0);
     const float new_h = adjust_step_size(o, step_size, error, limited, prev_error, accepted);

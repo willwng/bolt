@@ -5,11 +5,12 @@
 // coordinates and the path results stay in shared memory. Mirrors function_path.muscle_fn_path,
 // point_path.muscle_point_path, activation.activation_dynamics, contraction.contraction_dynamics,
 // function_path.apply_muscle_force_fn and point_path.apply_muscle_force_pt, and with OBS the point paths' moment arms
-// of post.compute_muscle_moments.
+// of post.compute_muscle_moments. With DYN, also what the adaptive Euler attempts read of the fiber states' derivatives
+// beyond their values (FiberStep), for the integrator options that need it.
 //
 // Include after the generated model header (namespace mmodel: NM, NQ, WPB, NFNE, ACTIVATION_DGF, the coordinate-sorted
-// force entries QF_ADR / QF_MUSCLE, the contraction order ORDER and the point path tables). The generated source then
-// defines fn_paths().
+// force entries QF_ADR / QF_MUSCLE, the contraction order ORDER and the point path tables) and the integrator options
+// (namespace imodel, pipeline.py). The generated source then defines fn_paths().
 #pragma once
 
 #include <type_traits>
@@ -57,7 +58,12 @@ struct MusArgs {
     const wp::vec2* site_cond_range;
     const float* coupler_scale;
     spatial_vector* body_F_muscle;
+    // The integrator's (the pipeline's array; null when no option needs it)
+    FiberStep* fiber_step;
 };
+
+// Whether the attempt kernels read the fiber states' FiberStep: the linearly implicit fiber update's J and sdot_t
+constexpr bool FIBER_STEP = imodel::LINEARLY_IMPLICIT_FIBERS;
 
 struct MusShared {
     bool active;  // the world is in range and still integrating
@@ -152,15 +158,17 @@ __device__ inline void muscles_world(const MusArgs& a, int w, int lane, MusShare
             const float length = s.length[m], velocity = s.velocity[m];
             const float activation = a.m_act[i];
             const float excitation = a.m_excitations[i];
+            float activation_dot = 0.0f;
             if constexpr (DYN) {
                 a.muscle_length[i] = length;
                 a.muscle_velocity[i] = velocity;
-                a.m_act_dot[i] = mmodel::ACTIVATION_DGF
+                activation_dot = mmodel::ACTIVATION_DGF
                                      ? activation_derivative_dgf(activation, excitation, mm.activation_time_const,
                                                                  mm.deactivation_time_const,
                                                                  mm.activation_dynamics_smoothing)
                                      : activation_derivative_millard(activation, excitation, mm.activation_time_const,
                                                                      mm.deactivation_time_const);
+                a.m_act_dot[i] = activation_dot;
             }
 
             ContractionOut o = contraction(mm, length, velocity, activation, a.m_state[i], a.rng_state);
@@ -187,6 +195,17 @@ __device__ inline void muscles_world(const MusArgs& a, int w, int lane, MusShare
                 a.muscle_actuation[i] = o.di.tendon_force;
                 s.actuation[m] = o.di.tendon_force;
                 a.m_state_dot[i] = mm.ignore_tendon_compliance ? 0.0f : o.vi.fiber_velocity / mm.optimal_fiber_length;
+            }
+            if constexpr (DYN && FIBER_STEP) {  // (a rigid tendon has no fiber state)
+                if (!mm.ignore_tendon_compliance) {
+                    FiberStep f{};
+                    if constexpr (imodel::LINEARLY_IMPLICIT_FIBERS) {
+                        const wp::vec2 jt = fiber_state_jacobian(mm, o, activation, activation_dot, velocity);
+                        f.jac = jt[0];
+                        f.dot_t = jt[1];
+                    }
+                    a.fiber_step[i] = f;
+                }
             }
             if constexpr (OBS) {
                 a.muscle_norm_fiber_length[i] = o.li.norm_fiber_length;

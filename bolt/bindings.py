@@ -46,6 +46,7 @@ __all__ = [
     "set_implicit_damping",
     "set_fused",
     "set_implicit_friction_damping",
+    "set_linearly_implicit_fibers",
     "set_activation_type",
     "set_contraction_type",
     "set_use_linear_stop",
@@ -341,6 +342,11 @@ def set_implicit_damping(m: Model, enabled: bool):
 
 def set_implicit_friction_damping(m: Model, enabled: bool):
     m.opt.implicit_friction_damping = enabled
+
+
+def set_linearly_implicit_fibers(m: Model, enabled: bool):
+    """ The linearly implicit update of the stiff compliant fibers in adaptive Euler (DGF contraction curves only) """
+    m.opt.linearly_implicit_fibers = enabled
 
 
 def set_fused(m: Model, d: Data, enabled: bool):

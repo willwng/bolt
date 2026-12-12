@@ -51,8 +51,8 @@ def calc_gaussian_like_curve_der(
         b3: float,
         b4: float
 ) -> float:
-    return (b1 * wp.exp(-(b2 - x) ** 2.0 / (2 * (b3 + b4 * x) ** 2.0)) *
-            (b2 - x) * (b3 + b2 * b4)) / (b3 + b4 * x) ** 3
+    w = b3 + b4 * x
+    return b1 * wp.exp(-(b2 - x) * (b2 - x) / (2.0 * w * w)) * (b2 - x) * (b3 + b2 * b4) / (w * w * w)
 
 
 ### --- Begin Fiber --- ###
@@ -69,6 +69,18 @@ def calc_active_force_length_multiplier(
                                  DGF_B32, DGF_B42) + \
         calc_gaussian_like_curve(x, DGF_B13, DGF_B23,
                                  DGF_B33, DGF_B43)
+
+
+@wp.func
+def calc_active_force_length_multiplier_derivative(
+        norm_fiber_length: float,
+        active_force_width_scale: float,
+) -> float:
+    scale = active_force_width_scale
+    x = (norm_fiber_length - 1.0) / scale + 1.0
+    return (calc_gaussian_like_curve_der(x, DGF_B11, DGF_B21, DGF_B31, DGF_B41) +
+            calc_gaussian_like_curve_der(x, DGF_B12, DGF_B22, DGF_B32, DGF_B42) +
+            calc_gaussian_like_curve_der(x, DGF_B13, DGF_B23, DGF_B33, DGF_B43)) / scale
 
 
 @wp.func
@@ -121,6 +133,20 @@ def calc_passive_force_multiplier(
     return (wp.exp(kPE * (norm_fiber_length - 1.0) / e0) - offset) / denom
 
 
+@wp.func
+def calc_passive_force_multiplier_derivative(
+        passive_force_multiplier: float,
+        min_norm_fiber_length: float,
+        passive_fiber_strain_at_one_norm_force: float
+) -> float:
+    """ The derivative of calc_passive_force_multiplier, from its value fpe: (kPE / e0) (fpe + offset / denom) """
+    kPE = DGF_KPE
+    e0 = passive_fiber_strain_at_one_norm_force
+    offset = wp.exp(kPE * (min_norm_fiber_length - 1.0) / e0)
+    denom = wp.exp(kPE) - offset
+    return (kPE / e0) * (passive_force_multiplier + offset / denom)
+
+
 ### --- Begin Tendon --- ###
 @wp.func
 def get_tendon_stiffness_parameter() -> float:
@@ -137,6 +163,19 @@ def calc_tendon_force_multiplier(
                            (norm_tendon_length - DGF_C2)) - DGF_C3)
     return wp.where(clamped, wp.clamp(tmp, consts.M_MIN_NORM_TENDON_FORCE,
                                       consts.M_MAX_NORM_TENDON_FORCE), tmp)
+
+
+@wp.func
+def calc_clamped_tendon_force_multiplier_derivative(
+        tendon_force_multiplier: float,
+) -> float:
+    """
+    The derivative of calc_tendon_force_multiplier(clamped=True), from its value fse: kT (fse + C3), and zero at the
+    clamps
+    """
+    clamped = tendon_force_multiplier <= consts.M_MIN_NORM_TENDON_FORCE or \
+        tendon_force_multiplier >= consts.M_MAX_NORM_TENDON_FORCE
+    return wp.where(clamped, 0.0, get_tendon_stiffness_parameter() * (tendon_force_multiplier + DGF_C3))
 
 
 @wp.func

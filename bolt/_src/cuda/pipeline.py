@@ -13,6 +13,7 @@ from ..contact import hunt_crossley
 from ..contact import stateful_contacts
 from ..dynamics import acceleration
 from ..dynamics import actuators
+from ..integrate import common
 from ..kinematics import position
 from ..kinematics import velocity
 from . import args
@@ -99,6 +100,18 @@ BOLT_STAGE(model) bolt_kin_dyn_proj(const __grid_constant__ bolt::KinArgs a, int
 """
 
 
+def integrator_options(m) -> tuple:
+    """ The adaptive Euler options the kernels bake in (namespace imodel): the linearly implicit fiber update """
+    return (common.linearly_implicit_fibers(m),)
+
+
+def _integrator_source(options: tuple) -> str:
+    (fibers,) = options
+    return "\n".join(["namespace imodel {  // the adaptive Euler options (pipeline.integrator_options)",
+                      f"constexpr bool LINEARLY_IMPLICIT_FIBERS = {'true' if fibers else 'false'};",
+                      "}  // namespace imodel"])
+
+
 def stage_problems(m, d) -> list[str]:
     """ What keeps the stage kernels from being generated for the model (empty: they can be) """
     out = skeleton_spec.check_supported(m, d) + muscle_spec.check_supported(m, d) + force_spec.check_supported(m, d)
@@ -124,7 +137,9 @@ class FusedPipeline:
         self.muscle = muscle_spec.spec_from_model(m, d)
         self.force = force_spec.spec_from_model(m, d)
         couplers = self.skeleton.ncoupler > 0
-        source = "\n".join([skeleton_spec.generate_source(self.skeleton), muscle_spec.generate_source(self.muscle),
+        self.integrator_options = integrator_options(m)
+        source = "\n".join([_integrator_source(self.integrator_options), skeleton_spec.generate_source(self.skeleton),
+                            muscle_spec.generate_source(self.muscle),
                             force_spec.generate_source(self.force), "#include \"integrator.cuh\"", _ENTRY_POINTS] +
                            ([_PROJECT_ENTRY_POINTS] if couplers else []))
         key = hashlib.sha256(source.encode()).hexdigest()[:16]
@@ -138,12 +153,16 @@ class FusedPipeline:
         self._kin = {(obs, proj): module.kernel(kin[obs, proj and couplers], stage) for obs, proj in kin}
         dyn = stage + (ARG_FLOAT,)
         self._dyn = {False: module.kernel("bolt_dyn", dyn), True: module.kernel("bolt_dyn_obs", dyn)}
+        # What the attempts read of the fiber states' derivatives beyond their values (bolt::FiberStep, 3 words per
+        # muscle), from the muscle kernel's dynamics pass: only for the options that need it
+        (fibers,) = self.integrator_options
+        self.fiber_step = wp.zeros((d.nworld, m.nmuscle, 3) if fibers else 0, dtype=wp.float32, device=self.device)
         self._muscles = {(True, True): module.kernel("bolt_muscles", stage),
                          (True, False): module.kernel("bolt_muscles_dyn", stage),
                          (False, True): module.kernel("bolt_muscles_obs", stage)}
         # The muscles' parameters as the muscle kernels read them (bolt::MuscleParams), in the module's memory
         module.kernel("bolt_muscle_params", (ARG_STRUCT,)).launch((m.nmuscle + 127) // 128, 128,
-                                                                    [args.pack(args.MUS, m, d)])
+                                                                    [args.pack(args.MUS, m, d, self)])
         frc = (ARG_STRUCT, ARG_INT) + (ARG_FLOAT,) * 3 + (ARG_INT,)
         self._forces = {True: module.kernel("bolt_forces", frc), False: module.kernel("bolt_forces_dyn", frc)}
         # The accelerations depend on the step with implicit damping (baked into the dynamics): attempt_pre is split
@@ -187,7 +206,7 @@ class FusedPipeline:
         the point paths' as compute_muscle_moments writes them; infos, force parts)
         """
         self._launch(self._muscles[(dynamics, observations)], self.muscle.worlds_per_block, d,
-                     args.pack(args.MUS, m, d), d.nworld)
+                     args.pack(args.MUS, m, d, self), d.nworld)
 
     def forces(self, m, d, observations: bool = True):
         """
@@ -266,13 +285,13 @@ class FusedPipeline:
         d.nintegrating.fill_(d.nworld)
         wp.capture_while(d.nintegrating, while_body=self._attempt, m=m, d=d)
         self._step_done.launch((d.nworld + _INT_BLOCK - 1) // _INT_BLOCK, _INT_BLOCK,
-                               [args.pack(args.INT, m, d), self._attempt_scratch, d.nworld])
+                               [args.pack(args.INT, m, d, self), self._attempt_scratch, d.nworld])
         d.integration_done.zero_()
         self.observe(m, d)
 
     def _attempt(self, m, d):
         """ euler_adaptive.attempt_adaptive_step: one attempt of every world still integrating """
-        int_args, n = args.pack(args.INT, m, d), d.nworld
+        int_args, n = args.pack(args.INT, m, d, self), d.nworld
         int_grid = (n + _INT_BLOCK // 32 - 1) // (_INT_BLOCK // 32)
         def pre(kernel):
             kernel.launch(int_grid, _INT_BLOCK, [int_args, self._attempt_scratch, n])
@@ -298,7 +317,8 @@ class FusedPipeline:
 def build_stages(m, d) -> FusedPipeline:
     """ The fused kernels of (m, d), built on first use, for any model stage_problems accepts (tests, profiling) """
     o = m.opt  # (the options the kernels bake in)
-    return cached(m, d, "pipeline", (o.implicit_damping, o.implicit_friction_damping), lambda: FusedPipeline(m, d))
+    return cached(m, d, "pipeline", (o.implicit_damping, o.implicit_friction_damping, *integrator_options(m)),
+                  lambda: FusedPipeline(m, d))
 
 
 def rebuild(m, d) -> FusedPipeline:
@@ -319,4 +339,5 @@ def get(m, d) -> FusedPipeline:
         return build_stages(m, d)
 
     o = m.opt
-    return cached(m, d, "checked", (o.integrator, o.implicit_damping, o.implicit_friction_damping), checked)
+    return cached(m, d, "checked", (o.integrator, o.implicit_damping, o.implicit_friction_damping,
+                                    *integrator_options(m)), checked)

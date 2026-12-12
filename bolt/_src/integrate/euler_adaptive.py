@@ -26,18 +26,20 @@ def attempt_adaptive_step(m: Model, d: Data):
     implicit = m.opt.implicit_friction_damping or m.opt.implicit_damping
     if implicit:
         forward.implicit_accelerations(m, d, 1.0)
+    # The stiff fibers' linearly implicit update, from the muscle info of the fwd before each advance
+    fibers = common.linearly_implicit_fibers(m)
 
     # Big step using full current step size, store y_1
-    common.advance(m, d, d.qacc, d.qvel, scale=1.0, time_scale=1.0)
+    common.advance(m, d, d.qacc, d.qvel, scale=1.0, time_scale=1.0, implicit_fibers=fibers)
     adaptive_common.save_state(m, d, 1)
 
     # Restore y_0 (note that y_0' is unmodified after restore). Take two half steps
     adaptive_common.restore_state(m, d, 0, only_on_reject=False)
     if implicit:
         forward.implicit_accelerations(m, d, 0.5)
-    common.advance(m, d, d.qacc, d.qvel, 0.5, time_scale=0.5)
+    common.advance(m, d, d.qacc, d.qvel, 0.5, time_scale=0.5, implicit_fibers=fibers)
     forward.fwd(m, d, implicit_step_scale=0.5)  # realize for mid-point
-    common.advance(m, d, d.qacc, d.qvel, 0.5, time_scale=0.5)
+    common.advance(m, d, d.qacc, d.qvel, 0.5, time_scale=0.5, implicit_fibers=fibers)
 
     # Compute error between y_1* and y_1
     adaptive_common.compute_error(m, d, 1, scale=1.0)
