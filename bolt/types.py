@@ -334,6 +334,9 @@ class Option:
       explicit_gravity: flag to compute gravity as an explicit force (or as fictitious acceleration)
       implicit_damping: flag to add h*damping to mass matrix for implicit damping
       implicit_friction_damping: flag to add h*(linearized Hunt-Crossley friction damping) to the articulated inertias
+      linearly_implicit_fibers: (adaptive Euler, DGF curves) flag to update the stiff compliant fibers' states (h*|J| >
+        0.5) linearly implicitly, s += h*(sdot + h*sdot_t)/(1 - h*J), with J = d sdot/ds and sdot_t = d sdot/dt at
+        fixed s in closed form from the muscle info; the other fibers take the explicit update
       visuals: whether to handle visual geometry
       nbeam_visuals: number of beam visuals (for rendering beams joints)
 
@@ -342,6 +345,9 @@ class Option:
       integrator: integrator type (IntegratorType)
 
       use_linear_stop: (debugging) use LinearStop instead of CoordinateLimitForce
+      fused: (CUDA, EULER_ADAPTIVE) run fwd and step with the model's generated warp-per-world CUDA kernels
+        (bolt/_src/cuda) instead of the per-stage Warp kernels. Set it with load_model(fused=True), which checks the
+        model is supported (bolt/_src/cuda/pipeline.py: check_supported) and builds the kernels
 
       wrap_smoothness_tol: (wrapping) max misalignment (rad) between straight and curved path segments. A path
         that folds back on itself (a straight segment running backward along a curved one) is therefore never smooth
@@ -368,6 +374,7 @@ class Option:
     explicit_gravity: bool
     implicit_damping: bool
     implicit_friction_damping: bool
+    linearly_implicit_fibers: bool
     visuals: bool
     nbeam_visuals: int
 
@@ -376,6 +383,7 @@ class Option:
     integrator: IntegratorType
 
     use_linear_stop: bool
+    fused: bool
 
     # Muscle wrapping (Scholz2015GeometryPath) options
     wrap_smoothness_tol: float

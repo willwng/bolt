@@ -69,7 +69,7 @@ def calc_fiber_length(
         parallelogram_height = get_fiber_width(optimal_fiber_length, optimal_pennation_angle)
         fiber_length = wp.sqrt(parallelogram_height * parallelogram_height + fiber_length_AT * fiber_length_AT)
     else:
-        fiber_length = minimum_fiber_length_along_tendon
+        fiber_length = minimum_fiber_length
     return fiber_length
 
 
@@ -92,9 +92,6 @@ def calc_pennation_angle(
     phi = 0.0
 
     if optimal_pennation_angle > 1e-8:
-        # Evaluate the geometry at the clamped length so phi is continuous at the minimum.
-        # For muscles whose minimum is set by the active force-length floor (not by the
-        # maximum pennation angle), forcing M_MAX_PENNATION_ANGLE there made cos(phi) jump.
         parallelogram_height = get_fiber_width(optimal_fiber_length, optimal_pennation_angle)
         max_sin_pennation_angle = wp.sin(consts.M_MAX_PENNATION_ANGLE)
         fiber_length = wp.max(norm_fiber_length, min_norm_fiber_length) * optimal_fiber_length

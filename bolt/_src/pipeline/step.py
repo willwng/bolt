@@ -4,6 +4,7 @@ from bolt.types import Data
 from bolt.types import IntegratorType
 from bolt.types import Model
 
+from ..cuda import pipeline as fused
 from ..integrate import euler_adaptive
 from ..integrate import euler_fixed
 from ..integrate import rk_adaptive
@@ -38,6 +39,10 @@ def step(m: Model, d: Data, realize_state: bool = False):
     (excitations, applied forces) are recomputed. Pass realize_state=True if qpos, qvel or other
     state was modified directly since the last step without going through bolt.reset.
     """
+    if m.opt.fused:
+        fused.get(m, d).step(m, d)
+        return
+
     if realize_state:
         forward.fwd(m, d)
     else:

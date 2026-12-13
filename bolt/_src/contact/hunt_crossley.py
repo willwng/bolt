@@ -104,8 +104,9 @@ def _process_contacts_hc(
 
         force += f_friction * v_t / v_slip
 
-    # Implicit friction damping, for contacts with ground
-    if implicit_friction_damping and (body1 == 0) != (body2 == 0):
+    # Implicit friction damping, added to each moving body of the contact (for a contact between two moving bodies,
+    # e.g. the two feet, each as if the other were ground: a block-diagonal approximation of the two-body damper)
+    if implicit_friction_damping:
         T = wp.identity(3, dtype=float) - wp.outer(normal, normal)
         C = f * ((ud + 2.0 * (us - ud)) / transition_velocity + uv) * T  # the slope at zero slip, in all directions
         if v_slip > BOLT_MINVAL:
@@ -118,14 +119,15 @@ def _process_contacts_hc(
                 slope -= f / transition_velocity * 4.0 * (us - ud) * vr * q * q
             t_hat = v_t / v_slip
             along = wp.outer(t_hat, t_hat)
-            C = wp.max(slope, 0.0) * along + (f_friction / v_slip) * (T - along)
-        moving = body1
-        X_GB = X_GB_1
-        if body1 == 0:
-            moving = body2
-            X_GB = X_GB_2
-        r = location - wp.transform_get_translation(X_GB)
-        wp.atomic_add(body_C_contact_out[worldid], moving, math.point_damper_matrix(r, C))
+            # abs, not max(slope, 0): on the falling (Stribeck) branch a light body can slip into sticking within one
+            # step, and zero damping along the slip then limits the step size (most with Richardson extrapolation)
+            C = wp.abs(slope) * along + (f_friction / v_slip) * (T - along)
+        if body1 != 0:
+            r1 = location - wp.transform_get_translation(X_GB_1)
+            wp.atomic_add(body_C_contact_out[worldid], body1, math.point_damper_matrix(r1, C))
+        if body2 != 0:
+            r2 = location - wp.transform_get_translation(X_GB_2)
+            wp.atomic_add(body_C_contact_out[worldid], body2, math.point_damper_matrix(r2, C))
 
     # Apply forces to bodies
     wp.atomic_add(body_F_contact_out[worldid], body1,
@@ -153,7 +155,11 @@ def _process_contacts_hc(
 
 
 @event_scope
-def contact_forces_hc(m: Model, d: Data):
+def contact_forces_hc(m: Model, d: Data, body_F_contact_out: wp.array = None, damping_matrices: bool = True):
+    """
+    body_F_contact_out: where the body forces go (default d.body_F_contact). damping_matrices=False: not the implicit
+    friction damping's d.body_C_contact (the fused pipeline's observations, whose force kernel wrote it)
+    """
     launch(
         _process_contacts_hc,
         dim=(d.naconmax),
@@ -161,10 +167,12 @@ def contact_forces_hc(m: Model, d: Data):
             m.geom_bodyid,
             d.integration_done, d.mob_X_GB, d.body_V_GB, d.nacon, d.contact.dist, d.contact.curvature,
             d.contact.stiffness, d.contact.dissipation, d.contact.transition_velocity, d.contact.worldid,
-            d.contact.geom, d.contact.pos, d.contact.frame, d.contact.friction, m.opt.implicit_friction_damping,
+            d.contact.geom, d.contact.pos, d.contact.frame, d.contact.friction,
+            m.opt.implicit_friction_damping and damping_matrices,
         ],
         outputs=[
-            d.body_F_contact, d.body_C_contact, d.grf, d.geom_cforce, d.body_self_cforce, d.geom_self_cforce
+            d.body_F_contact if body_F_contact_out is None else body_F_contact_out, d.body_C_contact, d.grf,
+            d.geom_cforce, d.body_self_cforce, d.geom_self_cforce
         ],
     )
     return

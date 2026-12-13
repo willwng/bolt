@@ -17,6 +17,30 @@ import opensim_oracle
 wp.config.log_level = wp.LOG_WARNING
 osim.Logger.setLevelString("error")
 
+
+def pytest_addoption(parser):
+    parser.addoption("--fused", action="store_true",
+                     help="run the models m.opt.fused supports with the generated CUDA kernels (load_model(fused=True))")
+
+
+def pytest_configure(config):
+    if not config.getoption("--fused"):
+        return
+    from bolt import bindings
+    from bolt._src.cuda import pipeline
+
+    load_model = bindings.load_model
+
+    def load_fused(*args, **kwargs):
+        lr = load_model(*args, **kwargs)
+        if not pipeline.check_supported(lr.model, lr.data):
+            bindings.set_fused(lr.model, lr.data, True)
+        return lr
+
+    bindings.load_model = load_fused
+    bolt.load_model = load_fused
+
+
 N_STATES = 16
 
 

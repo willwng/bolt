@@ -151,6 +151,36 @@ def test_contact_list_after_step(name, integrator):
     assert attempts_differed, "every world took the same number of attempts, so early finishers were not tested"
 
 
+@pytest.mark.parametrize("name", MODEL_NAMES)
+@pytest.mark.parametrize("integrator", [I.EULER_ADAPTIVE, I.RK_MERSON_ADAPTIVE], ids=lambda i: i.name)
+def test_contact_damping_after_step(name, integrator):
+    """ The contact damping matrix the next step starts from must survive later attempts by slower worlds """
+    m, d, rng = _setup(name, integrator)
+    if m.nxn_geom_pair_filtered.shape[0] == 0:
+        pytest.skip("no collision geom pairs")
+    bolt.set_implicit_friction_damping(m, True)
+    saw_damping = attempts_differed = False
+    for step in range(N_STEPS):
+        _new_inputs(m, d, rng)
+        bolt.increment_next_time(m, d, ADAPTIVE_DT)
+        bolt.step(m, d)
+        attempts = d.steps_attempted.numpy()
+        attempts_differed |= bool(attempts.min() != attempts.max())
+
+        after_step = d.body_C_contact.numpy().reshape(d.nworld, -1).astype(np.float64)
+        forward.fwd(m, d)
+        ref = d.body_C_contact.numpy().reshape(d.nworld, -1).astype(np.float64)
+        saw_damping |= bool(np.abs(ref).max() > 0.0)
+        atol = RTOL * max(np.abs(ref).max(), 1.0)
+        worst = np.abs(after_step - ref).max(axis=1)
+        bad = np.flatnonzero(worst > atol)
+        assert bad.size == 0, f"after step {step}: body_C_contact differs from a fresh forward pass in worlds " \
+                              f"{bad.tolist()} (max abs diff {worst.max():.3e}, tol {atol:.3e})"
+
+    assert saw_damping, "no contact damping was engaged"
+    assert attempts_differed, "every world took the same number of attempts, so early finishers were not tested"
+
+
 def test_reset_restarts_step_size_control():
     """ A reset world starts adaptive stepping like a freshly loaded one, not from its previous episode """
     m, d, rng = _setup(MODEL_NAMES[0], I.EULER_ADAPTIVE)

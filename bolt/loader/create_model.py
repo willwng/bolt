@@ -415,6 +415,7 @@ def make_options(
         explicit_gravity=True,
         implicit_damping=False,
         implicit_friction_damping=False,
+        linearly_implicit_fibers=True,
         visuals=requires_visuals,
         nbeam_visuals=nbeam_visuals,
 
@@ -423,6 +424,7 @@ def make_options(
         integrator=integrator,
 
         use_linear_stop=False,
+        fused=False,
 
         # OpenSim uses 1e-5 rad and a 1e-10 geodesic accuracy, which float32 can't resolve
         wrap_smoothness_tol=WRAP_SMOOTHNESS_TOL,

@@ -218,7 +218,9 @@ def reset_contact_state(m: Model, d: Data):
 
 
 @event_scope
-def contact_forces(m: Model, d: Data):
+def contact_forces(m: Model, d: Data, body_F_contact_out: wp.array = None, stl_contact_state_dot_out: wp.array = None):
+    """ body_F_contact_out, stl_contact_state_dot_out: where the body forces and the state derivatives go (default
+    d.body_F_contact, d.stl_contact_state_dot) """
     if m.nstlcontact:
         launch(
             _process_contacts,
@@ -227,6 +229,7 @@ def contact_forces(m: Model, d: Data):
                 m.stl_contact,
                 d.integration_done, d.site_pos_G, d.site_vel_G, d.mob_X_GB, d.stl_contact_state,
             ],
-            outputs=[d.stl_contact_state_dot, d.body_F_contact, d.grf]
+            outputs=[d.stl_contact_state_dot if stl_contact_state_dot_out is None else stl_contact_state_dot_out,
+                     d.body_F_contact if body_F_contact_out is None else body_F_contact_out, d.grf]
         )
     return

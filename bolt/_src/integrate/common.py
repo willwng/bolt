@@ -2,13 +2,17 @@ import warp as wp
 
 from bolt.consts import BOLT_SIG_REAL
 from bolt.types import ActuatorMetadata
+from bolt.types import ContractionType
 from bolt.types import Data
+from bolt.types import FiberVelocityInfo
 from bolt.types import Model
+from bolt.types import MuscleLengthInfo
 from bolt.types import MuscleMetadata
 from bolt.types import StatefulContact
 
 from .. import math
 from ..kinematics import mobilizers
+from ..muscle import contraction
 from ..warp_util import event_scope
 from ..warp_util import launch
 
@@ -126,6 +130,53 @@ def _next_muscle_state(
 
 
 @wp.kernel
+def _next_muscle_state_linearly_implicit(
+        # Model:
+        muscle_metadata: wp.array(dtype=MuscleMetadata),
+        # Data in:
+        integration_done_in: wp.array(dtype=bool),
+        m_state_in: wp.array2d(dtype=float),
+        m_state_dot_in: wp.array2d(dtype=float),
+        actual_step_size_in: wp.array(dtype=float),
+        m_act_in: wp.array2d(dtype=float),
+        m_act_dot_in: wp.array2d(dtype=float),
+        muscle_velocity_in: wp.array2d(dtype=float),
+        muscle_length_info_in: wp.array2d(dtype=MuscleLengthInfo),
+        muscle_velocity_info_in: wp.array2d(dtype=FiberVelocityInfo),
+        # In:
+        scale: float,
+        gate_scale: float,
+        # Data out:
+        m_state_out: wp.array2d(dtype=float),
+):
+    """
+    _next_muscle_state, with the stiff fibers' states (h_gate * |J| > 0.5, h_gate = gate_scale * the step) taking the
+    linearly implicit (Rosenbrock-W) Euler step s += h (sdot + h sdot_t) / (1 - h J) instead. J = d sdot / ds and sdot_t
+    are those of the evaluation point (contraction.fiber_state_jacobian_dgf): its muscle info and activation, so this
+    runs before the activations advance
+    """
+    worldid, muscle_id = wp.tid()
+    if integration_done_in[worldid]:
+        return
+    mm = muscle_metadata[muscle_id]
+    if mm.ignore_tendon_compliance:
+        m_state_out[worldid, muscle_id] = 0.0
+        return
+
+    step_size = actual_step_size_in[worldid] * scale
+    sdot = m_state_dot_in[worldid, muscle_id]
+    jt = contraction.fiber_state_jacobian_dgf(
+        mm, muscle_length_info_in[worldid, muscle_id], muscle_velocity_info_in[worldid, muscle_id],
+        m_act_in[worldid, muscle_id], m_act_dot_in[worldid, muscle_id], muscle_velocity_in[worldid, muscle_id])
+    # Only the fibers stiff on this step: on the others the explicit update is as stable and, right after a reset (the
+    # fast-changing sdot of fibers that aren't stiff), more accurate
+    if -actual_step_size_in[worldid] * gate_scale * jt[0] > 0.5:
+        sdot = (sdot + step_size * jt[1]) / (1.0 - step_size * jt[0])
+    norm_fiber_length = m_state_in[worldid, muscle_id] + step_size * sdot
+    m_state_out[worldid, muscle_id] = wp.clamp(norm_fiber_length, mm.min_norm_fiber_length, mm.max_norm_fiber_length)
+
+
+@wp.kernel
 def _next_actuator_activation(
         # Model:
         actuator_metadata: wp.array(dtype=ActuatorMetadata),
@@ -223,6 +274,14 @@ def _update_fixed_step_size(
     return
 
 
+def linearly_implicit_fibers(m: Model) -> bool:
+    """
+    Whether adaptive Euler's stiff fibers take advance's linearly implicit update: m.opt.linearly_implicit_fibers, with
+    the DGF curves (the closed-form Jacobian's)
+    """
+    return bool(m.opt.linearly_implicit_fibers) and m.opt.contraction_type == ContractionType.DGF
+
+
 @event_scope
 def advance(
         m: Model,
@@ -231,21 +290,38 @@ def advance(
         qvel: wp.array,
         scale: float,
         time_scale: float,
-        symplectic: bool = True
+        symplectic: bool = True,
+        implicit_fibers: bool = False,
+        fiber_gate_scale: float | None = None,
 ):
-    """Advance state and time given state derivatives"""
+    """
+    Advance state and time given state derivatives. implicit_fibers (DGF curves): the stiff compliant fibers take the
+    linearly implicit update of _next_muscle_state_linearly_implicit, which reads the muscle info of the fwd that
+    computed the derivatives; it gates on h * fiber_gate_scale (default: scale, the step taken)
+    """
     if m.nmuscle:
+        # The fiber states first: the linearly implicit update reads the activations of the evaluation point
+        if implicit_fibers:
+            launch(
+                _next_muscle_state_linearly_implicit,
+                dim=(d.nworld, m.nmuscle),
+                inputs=[m.muscle_metadata, d.integration_done, d.m_state, d.m_state_dot, d.actual_step_size,
+                        d.m_act, d.m_act_dot, d.muscle_velocity, d.muscle_length_info, d.muscle_velocity_info,
+                        scale, scale if fiber_gate_scale is None else fiber_gate_scale],
+                outputs=[d.m_state],
+            )
+        else:
+            launch(
+                _next_muscle_state,
+                dim=(d.nworld, m.nmuscle),
+                inputs=[m.muscle_metadata, d.integration_done, d.m_state, d.m_state_dot, d.actual_step_size, scale],
+                outputs=[d.m_state],
+            )
         launch(
             _next_muscle_activation,
             dim=(d.nworld, m.nmuscle),
             inputs=[m.muscle_metadata, d.integration_done, d.m_act, d.m_act_dot, d.actual_step_size, scale],
             outputs=[d.m_act],
-        )
-        launch(
-            _next_muscle_state,
-            dim=(d.nworld, m.nmuscle),
-            inputs=[m.muscle_metadata, d.integration_done, d.m_state, d.m_state_dot, d.actual_step_size, scale],
-            outputs=[d.m_state],
         )
 
     if m.nactuator:
