@@ -1,7 +1,6 @@
 import warp as wp
 
 from bolt.consts import M_MAX_NORM_TENDON_FORCE
-from bolt.types import ContractionType
 from bolt.types import Data
 from bolt.types import Model
 from bolt.types import MuscleLengthInfo
@@ -137,11 +136,12 @@ def attempt_adaptive_step(m: Model, d: Data):
 
     # With implicit damping, accelerations depend on the step
     implicit = m.opt.implicit_friction_damping or m.opt.implicit_damping
-    # Linearly implicit compliant-fiber update (closed-form fiber Jacobian, DGF curves only)
-    lin_fibers = m.opt.linearly_implicit_fibers and m.opt.contraction_type == ContractionType.DGF
-    # Local Richardson extrapolation: the fiber gate must pick the same update in the full and the half steps
+    # The stiff fibers' linearly implicit update, from the muscle info of the fwd before each advance
+    fibers = common.linearly_implicit_fibers(m)
+    # Local Richardson extrapolation: the fiber gate must pick the same update in the full and the half steps, so it
+    # is decided with the attempt's full step
     extrap = m.opt.richardson_extrapolation
-    fiber_kw = dict(linearly_implicit_fibers=lin_fibers, fiber_gate_full_step=extrap)
+    fiber_kw = dict(implicit_fibers=fibers, fiber_gate_scale=1.0 if extrap else None)
     if extrap:
         mark_fiber_kinks(m, d)
     if implicit:

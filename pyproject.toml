@@ -25,6 +25,9 @@ bolt-test = "bolt.test:main"
 [tool.setuptools.packages.find]
 include = ["bolt*"]
 
+[tool.setuptools.package-data]
+"bolt._src.cuda" = ["include/*.cuh"]  # compiled per model at run time
+
 [project.optional-dependencies]
 test = ["pytest"]
 

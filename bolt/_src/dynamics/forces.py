@@ -196,6 +196,8 @@ def _calc_qfrc_from_ufrc(
 def _reset_forces(
         # Data in:
         integration_done_in: wp.array(dtype=bool),
+        # In:
+        implicit_friction_damping: bool,
         # Data out:
         body_F_gravity_out: wp.array2d(dtype=wp.spatial_vector),
         body_F_contact_out: wp.array2d(dtype=wp.spatial_vector),
@@ -210,9 +212,11 @@ def _reset_forces(
         geom_cforce_out: wp.array2d(dtype=float),
         geom_self_cforce_out: wp.array2d(dtype=float),
         body_self_cforce_out: wp.array2d(dtype=float),
+        body_C_contact_out: wp.array2d(dtype=wp.spatial_matrix),
 ):
     worldid, i = wp.tid()
-    # Worlds that finished integrating keep their forces, which describe their final state
+    # Worlds that finished integrating keep their forces, which describe their final state (and their contact damping,
+    # which their next step's first attempt uses)
     if integration_done_in[worldid]:
         return
 
@@ -221,6 +225,8 @@ def _reset_forces(
         body_F_contact_out[worldid, i] = wp.spatial_vector()
         body_F_muscle_out[worldid, i] = wp.spatial_vector()
         body_self_cforce_out[worldid, i] = 0.0
+        if implicit_friction_damping:
+            body_C_contact_out[worldid, i] = wp.spatial_matrix()
     if i < ufrc_spring_out.shape[1]:
         ufrc_spring_out[worldid, i] = 0.0
         ufrc_damper_out[worldid, i] = 0.0
@@ -242,15 +248,13 @@ def reset_forces(m: Model, d: Data):
     launch(
         _reset_forces,
         dim=(d.nworld, max(m.nbody, m.nv, m.nq, m.ngeom, 1)),
-        inputs=[d.integration_done],
+        inputs=[d.integration_done, m.opt.implicit_friction_damping],
         outputs=[
             d.body_F_gravity, d.body_F_contact, d.body_F_muscle,
             d.ufrc_spring, d.ufrc_damper, d.qfrc_muscle, d.ufrc_muscle, d.ufrc_actuator, d.ufrc_limit,
-            d.grf, d.geom_cforce, d.geom_self_cforce, d.body_self_cforce,
+            d.grf, d.geom_cforce, d.geom_self_cforce, d.body_self_cforce, d.body_C_contact,
         ],
     )
-    if m.opt.implicit_friction_damping:
-        d.body_C_contact.zero_()
 
 
 @event_scope

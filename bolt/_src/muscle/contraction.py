@@ -16,6 +16,7 @@ from ..warp_util import event_scope
 from ..warp_util import launch
 from . import force_curves
 from . import pennation
+from .curves import dgf
 
 wp.set_module_options({"enable_backward": False})
 
@@ -382,6 +383,66 @@ def _contraction_dynamics_fused_kernel(
     mdi[muscle_id].tendon_force = fse * mm.max_isometric_force
     mdi[muscle_id].norm_tendon_force = fse
     return
+
+
+@wp.func
+def is_fiber_pinned(mm: MuscleMetadata, mli: MuscleLengthInfo, fvi: FiberVelocityInfo) -> bool:
+    """ The contraction kernel held the fiber at its minimum length (pennation.is_fiber_state_clamped: velocity 0) """
+    return mli.norm_fiber_length <= mm.min_norm_fiber_length and fvi.norm_fiber_velocity == 0.0
+
+
+@wp.func
+def fiber_state_jacobian_dgf(
+        mm: MuscleMetadata,
+        mli: MuscleLengthInfo,
+        fvi: FiberVelocityInfo,
+        activation: float,
+        activation_dot: float,
+        path_velocity: float,
+) -> wp.vec2:
+    """
+    J = d sdot / ds and sdot_t = d sdot / dt at fixed s of a compliant fiber's state s (DGF curves), from the muscle
+    info of the contraction: the implicit-function theorem on the fiber velocity equation it solves,
+      G(v; s, L, a) = (a fal(s) fv(v) + fpe(s) + beta v) cos(phi(s)) - fse(lt(s, L)) = 0,   sdot = v_max v
+    Returns (0, 0) for a pinned fiber (is_fiber_pinned) or where G_v vanishes
+    """
+    s = mli.norm_fiber_length
+    v = fvi.norm_fiber_velocity
+    if is_fiber_pinned(mm, mli, fvi):
+        return wp.vec2(0.0, 0.0)
+    cphi = mli.cos_pennation_angle
+    sphi = mli.sin_pennation_angle
+    fal = mli.fiber_active_force_length_multiplier
+    fpe = mli.fiber_passive_force_length_multiplier
+    fv = fvi.fiber_force_velocity_multiplier
+    beta = mm.fiber_damping
+    a = activation
+
+    dfal = dgf.calc_active_force_length_multiplier_derivative(s, mm.active_force_width_scale)
+    dfpe = dgf.calc_passive_force_multiplier_derivative(fpe, mm.min_norm_fiber_length, mm.strain_at_one_norm_force)
+    dfse = dgf.calc_clamped_tendon_force_multiplier_derivative(mli.tendon_force_multiplier)
+    dfv = dgf.calc_force_velocity_multiplier_derivative(v)
+
+    # Constant-height pennation: phi' = -tan(phi) / s and d(s cos phi)/ds = 1 / cos phi above the minimum length; below
+    # it, the angle is the one at the minimum (phi' = 0)
+    dphi = 0.0
+    dscos = cphi
+    if s > mm.min_norm_fiber_length and sphi > 0.0 and cphi > BOLT_SIG_REAL:
+        dphi = -(sphi / cphi) / s
+        dscos = 1.0 / cphi
+
+    F = a * fal * fv + fpe + beta * v
+    Gv = (a * fal * dfv + beta) * cphi
+    if wp.abs(Gv) < BOLT_SIG_REAL:
+        return wp.vec2(0.0, 0.0)
+    # The normalized tendon length is (L - s l_opt cos phi) / l_ts: d lt/ds = -(l_opt / l_ts) d(s cos phi)/ds
+    dlt = -(mm.optimal_fiber_length / mm.tendon_slack_length) * dscos
+    Gs = (a * dfal * fv + dfpe) * cphi - F * sphi * dphi - dfse * dlt
+    GL = -dfse / mm.tendon_slack_length
+    Ga = fal * fv * cphi
+    jac = -mm.v_max * Gs / Gv
+    dot_t = -mm.v_max * (GL * path_velocity + Ga * activation_dot) / Gv
+    return wp.vec2(jac, dot_t)
 
 
 @wp.kernel

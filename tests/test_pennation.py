@@ -1,6 +1,5 @@
 """
-Validate Bolt's pennation model (bolt/_src/muscle/pennation.py) against OpenSim's MuscleFixedWidthPennationModel,
-which Thelen2003Muscle and Millard2012EquilibriumMuscle use.
+Validate pennation model (bolt/_src/muscle/pennation.py) against OpenSim's MuscleFixedWidthPennationModel.
 
 For every muscle of every test model, Bolt's functions and OpenSim's are evaluated on the same inputs over Bolt's
 fiber-length range [min, max]. Bolt's minimum fiber length is the larger of the pennation model's minimum and its
@@ -170,6 +169,19 @@ def test_pennation_angle_continuous_at_minimum(comparison):
     # |dphi/ds| = tan(phi)/s bounds the change over one sample
     bound = np.tan(phi[at_min]) / c["s"][at_min] * step * 1.5 + ANGLE_ATOL
     assert np.all(jump <= bound)
+
+
+def test_rigid_tendon_fiber_length_below_minimum(comparison):
+    """
+    Below the minimum length along the tendon, calc_fiber_length returns the minimum fiber length itself, not the
+    minimum length along the tendon (which the contraction kernel's clamp would otherwise hide)
+    """
+    c = comparison
+    x = c["inputs"]
+    s_min_len = x["s_min"] * x["l_opt"]
+    below = x["path_length"] - x["tendon_slack"] < s_min_len * math.cos(consts.M_MAX_PENNATION_ANGLE)
+    assert below.any(), "the inputs must reach below the minimum length along the tendon"
+    np.testing.assert_allclose(c["bolt"]["rigid_fiber_length"][below], s_min_len[below], rtol=LENGTH_RTOL)
 
 
 def test_rigid_tendon_fiber_length_matches_opensim(comparison):

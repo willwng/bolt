@@ -239,9 +239,8 @@ def _calc_udot_pass_outward(
     )
 
 
-@event_scope
-def calc_udot(m: Model, d: Data):
-    # Initialize world acceleration if not explicitly using gravity force
+def world_acceleration(m: Model, d: Data):
+    """ Initializes the ground's acceleration to -gravity when gravity is not an explicit force """
     if not m.opt.explicit_gravity:
         launch(
             _acc_world,
@@ -249,6 +248,11 @@ def calc_udot(m: Model, d: Data):
             inputs=[d.integration_done, m.opt.gravity],
             outputs=[d.body_A_GB]
         )
+
+
+@event_scope
+def calc_udot(m: Model, d: Data):
+    world_acceleration(m, d)
     solve_udot(m, d, d.ufrc_total, d.body_F, d.body_articulated_centrifugal_force, d.mob_coriolis_acc,
                d.qacc, d.body_A_GB)
 

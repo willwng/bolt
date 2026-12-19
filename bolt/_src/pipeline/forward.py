@@ -6,6 +6,7 @@ from bolt.types import Model
 from ..contact import collision_driver
 from ..contact import hunt_crossley
 from ..contact import stateful_contacts
+from ..cuda import pipeline as fused
 from ..dynamics import acceleration
 from ..dynamics import actuators
 from ..dynamics import constraints
@@ -171,6 +172,9 @@ def realize_forces(m: Model, d: Data):
 @event_scope
 def fwd(m: Model, d: Data, implicit_step_scale: float = 1.0, project: bool = False):
     """ Forward dynamics. No integration. project puts the state back on the constraints first (after a step) """
+    if m.opt.fused:
+        fused.get(m, d).fwd(m, d, implicit_step_scale=implicit_step_scale, project=project)
+        return
     reset_forces(m, d)
     realize_position(m, d, run_reset=False, project=project)
     realize_velocity(m, d)
@@ -187,6 +191,9 @@ def implicit_accelerations(m: Model, d: Data, implicit_step_scale: float):
     """
     Recomputes the accelerations for a step of implicit_step_scale * the actual step size
     """
+    if m.opt.fused:
+        fused.get(m, d).dynamics(m, d, implicit_step_scale=implicit_step_scale)
+        return
     realize_articulated_body_inertia(m, d, implicit_step_scale)
     compute_accelerations(m, d)
     return
