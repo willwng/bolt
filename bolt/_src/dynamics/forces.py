@@ -208,7 +208,7 @@ def _reset_forces(
         ufrc_muscle_out: wp.array2d(dtype=float),
         ufrc_actuator_out: wp.array2d(dtype=float),
         ufrc_limit_out: wp.array2d(dtype=float),
-        grf_out: wp.array(dtype=wp.vec3),
+        grf_out: wp.array2d(dtype=wp.vec3),
         geom_cforce_out: wp.array2d(dtype=float),
         geom_self_cforce_out: wp.array2d(dtype=float),
         body_self_cforce_out: wp.array2d(dtype=float),
@@ -238,8 +238,8 @@ def _reset_forces(
     if i < geom_cforce_out.shape[1]:
         geom_cforce_out[worldid, i] = 0.0
         geom_self_cforce_out[worldid, i] = 0.0
-    if i == 0:
-        grf_out[worldid] = wp.vec3()
+    if i < grf_out.shape[1]:
+        grf_out[worldid, i] = wp.vec3()
 
 
 @event_scope
@@ -247,12 +247,12 @@ def reset_forces(m: Model, d: Data):
     """ Zeros the force accumulators of the worlds that are still integrating """
     launch(
         _reset_forces,
-        dim=(d.nworld, max(m.nbody, m.nv, m.nq, m.ngeom, 1)),
+        dim=(d.nworld, max(m.nbody, m.nv, m.nq, m.ngeom, m.nobject)),
         inputs=[d.integration_done, m.opt.implicit_friction_damping],
         outputs=[
             d.body_F_gravity, d.body_F_contact, d.body_F_muscle,
             d.ufrc_spring, d.ufrc_damper, d.qfrc_muscle, d.ufrc_muscle, d.ufrc_actuator, d.ufrc_limit,
-            d.grf, d.geom_cforce, d.geom_self_cforce, d.body_self_cforce, d.body_C_contact,
+            d.object_grf, d.geom_cforce, d.geom_self_cforce, d.body_self_cforce, d.body_C_contact,
         ],
     )
 

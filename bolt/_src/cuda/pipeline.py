@@ -277,7 +277,7 @@ class FusedPipeline:
         position.attachment_kinematics(m, d)
         velocity.attachment_kinematics_vel(m, d)
         collision_driver.collision(m, d)
-        d.grf.zero_()
+        d.object_grf.zero_()
         d.geom_cforce.zero_()
         d.geom_self_cforce.zero_()
         d.body_self_cforce.zero_()

@@ -25,6 +25,10 @@ from .loader.converters.converted_objects import GROUND as GROUND
 from .loader.converters.converted_objects import GROUND_COLLIDER as GROUND_COLLIDER
 
 from .loader.model_load_result import ModelLoadResult as ModelLoadResult
+from .loader.model_load_result import ObjectLayout as ObjectLayout
+from .loader.model_load_result import GroupLayout as GroupLayout
+from .loader.scene import Scene as Scene
+from .loader.scene import SceneObject as SceneObject
 
 from .bindings import *
 from .paths import *

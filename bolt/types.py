@@ -548,6 +548,9 @@ class Model:
       nswingtwist: number of swing-twist limits
       nwrap: number of muscle wrapping obstacles (summed over muscles)
       ncoupler: number of coordinate coupler constraints
+      nobject: number of objects (models) sharing the world: a scene's (bolt.load_scene), or 1. Each object's bodies,
+        qpos, dofs, muscles, actuators, geoms and sites (within each site group) are contiguous, object after object
+      object_collides: for each object, whether its geoms collide with other objects' geoms
 
       nfunctions: number of custom functions
       nlinearfn: number of linear functions
@@ -576,6 +579,7 @@ class Model:
       body_mass_center: local transform of center of mass      (nbody, transform)
 
       body_parentid: id of body's parent                       (nbody,)
+      body_objectid: object of each body (-1 for ground)       (nbody,)
       body_tree: list of body ids by tree level
       body_children: list of body ids of each body's children
       body_children_adr: start adr in 'body_children'          (nbody,)
@@ -719,6 +723,8 @@ class Model:
     nswingtwist: int
     nwrap: int
     ncoupler: int
+    nobject: int
+    object_collides: tuple[bool, ...]
 
     nfunctions: int
     nlinearfn: int
@@ -747,6 +753,7 @@ class Model:
     body_mass_center: array("nbody", wp.vec3)
 
     body_parentid: array("nbody", int)
+    body_objectid: array("nbody", int)
     body_tree: tuple[wp.array(dtype=int), ...]
     body_children: array("*", int)
     body_children_adr: array("nbody", int)
@@ -981,9 +988,10 @@ class Data:
       body_F_applied: applied Cartesian force/torque              (nworld, nbody, 6)
 
      * post-dynamics analytics *
-      grf: ground reaction force                                  (nworld, 3)
+      object_grf: ground reaction force on each object                   (nworld, nobject, 3)
       geom_cforce: contact force on geoms                         (nworld, ngeom)
       geom_self_cforce: normal force on geoms, excl. ground ctc   (nworld, ngeom)
+        (contacts within an object and between objects)
       body_self_cforce: normal force on bodies, excl. ground      (nworld, nbody)
       joint_moments: net moment                                   (nworld, nv)
 
@@ -1135,7 +1143,13 @@ class Data:
     ufrc_applied: array("nworld", "nv", float)
     body_F_applied: array("nworld", "nbody", wp.spatial_vector)
 
-    grf: array("nworld", wp.vec3)
+    object_grf: array("nworld", "nobject", wp.vec3)
+
+    @property
+    def grf(self) -> wp.array:
+        """Preserve the original one-vector-per-world view for single models."""
+        return self.object_grf.flatten() if self.object_grf.shape[1] == 1 else self.object_grf
+
     geom_cforce: array("nworld", "ngeom", float)
     geom_self_cforce: array("nworld", "ngeom", float)
     body_self_cforce: array("nworld", "nbody", float)

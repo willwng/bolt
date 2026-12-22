@@ -1,3 +1,5 @@
+from typing import Callable
+
 from .converted_objects import JointData, BodyData, GROUND_BODY
 
 
@@ -90,15 +92,30 @@ class KinematicTree:
         add_to_levels(self.root)
         return levels
 
-    def forward_ordering(self) -> list[KinematicTreeNode]:
-        """ Return a list of nodes in forward kinematic order, ignoring ground """
+    def forward_ordering(self, root_group: Callable[[KinematicTreeNode], int] | None = None) -> list[KinematicTreeNode]:
+        """
+        Return a list of nodes in forward kinematic order (ground first). With root_group, which maps each child of
+        ground to a group (e.g. an object of a scene), the groups' subtrees come one after another (ascending group),
+        each level by level, so every group's nodes are contiguous
+        """
         # For a simple DFS ordering:
         # ordering = []
         # self._dfs(self.root, callback=lambda node: ordering.append(node))
 
         # However, it might improve memory coalescing to pack bodies in the same level together
-        body_tree_levels = self.create_body_tree(names_only=False)
-        ordering = [node for level in body_tree_levels for node in level]
+        if root_group is None:
+            body_tree_levels = self.create_body_tree(names_only=False)
+            return [node for level in body_tree_levels for node in level]
+
+        ordering = [self.root]
+        roots = {}
+        for node in self.root.children:
+            roots.setdefault(root_group(node), []).append(node)
+        for group in sorted(roots):
+            level = roots[group]
+            while level:
+                ordering += level
+                level = [child for node in level for child in node.children]
         return ordering
 
 

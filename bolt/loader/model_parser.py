@@ -1,5 +1,6 @@
 """ Convert the OpenSim model into dataclasses """
 from dataclasses import dataclass
+from dataclasses import field
 from typing import Optional
 
 import opensim as osim
@@ -47,6 +48,9 @@ class ParsedModel:
     sites_contact: list
     sites_marker: list
     sites_rem: list
+    # A scene's objects, in order, each a parsed model with its names prefixed "<object>/" (see model_merge.py).
+    # Empty for a single model
+    objects: list[str] = field(default_factory=list)
 
     @property
     def sites(self) -> list:

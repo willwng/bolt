@@ -9,11 +9,13 @@ from bolt.loader import model_loader
 from bolt.loader.converters import muscle_helper, geom_helper
 from bolt.loader.converters.converted_objects import UserGeomData, GeomData
 from bolt.loader.model_load_result import ModelLoadResult
+from bolt.loader.scene import Scene
 from bolt.render.renderer import Renderer, RendererType
 from bolt.types import Model, Data, IntegratorType, ActivationType, ContractionType, MuscleMetadata, StepEstimator
 
 __all__ = [
     "load_model",
+    "load_scene",
     "convert_user_collider",
     "update_colliders",
     "reinitialize_model",
@@ -115,6 +117,7 @@ __all__ = [
     "collider_self_forces",
     "body_self_collisions",
     "grf",
+    "object_grf",
     "joint_moments",
 ]
 
@@ -137,6 +140,34 @@ def load_model(
         muscle_fn_path=muscle_fn_path,
         render_kinematic_tree=render_kinematic_tree,
     )
+    return _initialized(load_result, fused)
+
+
+def load_scene(
+        scene: Scene,
+        n_worlds: int,
+        integrator: IntegratorType,
+        requires_visuals: bool,
+        render_kinematic_tree: bool = False,
+        fused: bool = False,
+) -> ModelLoadResult:
+    """
+    Loads a scene: several objects (OpenSim models) sharing every world's ground. Their names are prefixed with
+    "<object>/" (e.g. "agent1/pelvis_tx"), and load_result.objects and load_result.groups give each object's and each
+    scene object's contiguous ids (see bolt.Scene, ObjectLayout, GroupLayout).
+    fused: run fwd and step with the model's generated CUDA kernels (see set_fused)
+    """
+    load_result = model_loader.load_scene(
+        scene=scene,
+        n_worlds=n_worlds,
+        integrator=integrator,
+        requires_visuals=requires_visuals,
+        render_kinematic_tree=render_kinematic_tree,
+    )
+    return _initialized(load_result, fused)
+
+
+def _initialized(load_result: ModelLoadResult, fused: bool) -> ModelLoadResult:
     m, d = load_result.model, load_result.data
     reinitialize_model(m, d)
     if fused:
@@ -644,7 +675,15 @@ def body_self_collisions(d: Data) -> torch.Tensor:
 
 
 def grf(d: Data) -> torch.Tensor:
-    return wp.to_torch(d.grf)
+    """ Ground reaction force (nworld, 3) of a single model (see object_grf for a scene) """
+    if d.object_grf.shape[1] != 1:
+        raise ValueError(f"The ground reaction force is per object in a scene of {d.object_grf.shape[1]}, use object_grf")
+    return wp.to_torch(d.object_grf)[:, 0]
+
+
+def object_grf(d: Data) -> torch.Tensor:
+    """ Ground reaction force on each object (nworld, nobject, 3) """
+    return wp.to_torch(d.object_grf)
 
 
 def joint_moments(d: Data) -> torch.Tensor:

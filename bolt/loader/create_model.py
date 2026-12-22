@@ -51,15 +51,23 @@ def create_model(
         parsed: ParsedModel,
         topology: ModelTopology,
         integrator: IntegratorType,
-        requires_visuals: bool
+        requires_visuals: bool,
+        object_collides: tuple[bool, ...] = (True,),
 ) -> Model:
+    """
+    object_collides: for each object of the scene (one for a single model), whether its colliders touch other objects'
+    """
     m = new_unset_class(Model)
+    m.nobject = max(1, len(parsed.objects))
+    if len(object_collides) != m.nobject:
+        raise ValueError(f"Expected a collide flag for each of the {m.nobject} objects, got {len(object_collides)}")
+    m.object_collides = tuple(object_collides)
     pack_bodies(m, topology)
     pack_joints(m, topology)
     pack_custom_joints(m, parsed, topology)
     pack_coordinate_forces(m, parsed, topology)
     pack_couplers(m, parsed, topology)
-    pack_geoms(m, parsed.geoms, topology.body_ordering, topology.body_parent_id)
+    pack_geoms(m, parsed.geoms, topology.body_ordering, topology.body_parent_id, topology.body_object_id)
     pack_sites_and_contacts(m, parsed, topology)
     pack_visuals(m, parsed, topology)
     pack_muscles(m, parsed, topology)
@@ -82,6 +90,7 @@ def pack_bodies(m: Model, topology: ModelTopology):
     m.body_mass_center = to_warp_array([body.mass_center for body in bodies], dtype=wp.vec3)
     m.body_unit_inertia_OB_B = to_warp_array([body.unit_inertia_OB_B for body in bodies], dtype=wp.mat33)
     m.body_parentid = to_warp_array(topology.body_parent_id, dtype=int)
+    m.body_objectid = to_warp_array(topology.body_object_id, dtype=int)
     m.body_tree = tuple([to_warp_array(level, dtype=int) for level in topology.body_tree])
     m.body_children = to_warp_array(topology.body_children, dtype=int)
     m.body_children_num = to_warp_array(topology.body_children_num, dtype=int)
@@ -234,8 +243,12 @@ def pack_couplers(m: Model, parsed: ParsedModel, topology: ModelTopology):
     return
 
 
-def pack_geoms(m: Model, geoms: list[GeomData], body_ordering: dict[str, int], body_parent_id: list[int]):
-    """ Collider (geom) fields, including broadphase pair registration. Also used to update colliders later """
+def pack_geoms(m: Model, geoms: list[GeomData], body_ordering: dict[str, int],
+               body_parent_id: list[int], body_object_id: list[int]):
+    """
+    Collider (geom) fields, including broadphase pair registration. Also used to update colliders later.
+    Needs the bodies packed (pack_bodies) and m.object_collides
+    """
     geom_type = [geom.geom_type for geom in geoms]
     geom_body_id = apply_map_to_list([geom.body_name for geom in geoms], body_ordering)
     m.ngeom = len(geoms)
@@ -253,7 +266,8 @@ def pack_geoms(m: Model, geoms: list[GeomData], body_ordering: dict[str, int], b
 
     # Broadphase registration
     geom_type_pair_count, nxn_geom_pair_filtered, nxn_pairid_filtered = (
-        geom_helper.prepare_contacts(geom_type, geom_body_id, body_parent_id, m.ngeom))
+        geom_helper.prepare_contacts(geom_type, geom_body_id, body_parent_id, m.ngeom,
+                                     [body_object_id[b] for b in geom_body_id], m.object_collides))
     m.geom_pair_type_count = tuple(geom_type_pair_count)
     m.nxn_geom_pair_filtered = wp.array(nxn_geom_pair_filtered, dtype=wp.vec2i)
     m.nxn_pairid_filtered = wp.array(nxn_pairid_filtered, dtype=wp.vec2i)
@@ -295,6 +309,9 @@ def pack_sites_and_contacts(m: Model, parsed: ParsedModel, topology: ModelTopolo
         dtype=wp.vec3i)
     m.site_moving_X_BF = to_warp_array([site.moving_X_BF for site in sites], dtype=wp.transform)
 
+    for contact in parsed.stl_contacts:
+        if topology.body_ordering[contact.station.body_name] == 0:
+            raise ValueError(f"Stateful contact '{contact.name}' cannot act on the shared ground")
     stateful_contact_data = stateful_contact_helper.create_stateful_contact_data(
         stateful_contact_data=parsed.stl_contacts,
         site_start_stl=parsed.site_adr_contact,

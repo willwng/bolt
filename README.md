@@ -117,3 +117,39 @@ model, collider or integrator option changes. Warm up the updated pipeline befor
 For throughput measurements, add `--warmup 2 --batch-size 10` to `python -m bolt.test --benchmark` with your
 model arguments. This advances two untimed intervals and groups graph launches between synchronizations. The default batch size of
 one enables per-step timings and contact counts.
+
+## Multiple objects in a world
+
+Use `bolt.load_scene` to simulate interacting models. Each world contains every object in the scene.
+Worlds are independent. Copies start in the same pose, so place them before stepping.
+
+```python
+import bolt
+
+scene = bolt.Scene((bolt.SceneObject("ball", "data/models/ball.osim", count=2),))
+lr = bolt.load_scene(scene, n_worlds=4, integrator=bolt.IntegratorType.EULER_FIXED,
+                     requires_visuals=False)
+m, d = lr.model, lr.data
+q = d.qpos.numpy().copy()
+for i, obj in enumerate(lr.groups["ball"].copies):
+    q[:, obj.qpos.start + obj.qpos_id_lookup["ball_tx"]] = i * 0.5
+    q[:, obj.qpos.start + obj.qpos_id_lookup["ball_ty"]] = 1.0
+d.qpos.assign(q)
+d.world_reset.fill_(True)
+bolt.reset(m, d)
+bolt.rollout(m, d, dt=0.001, nstep=10)
+forces = bolt.object_grf(d)  # (4 worlds, 2 balls, 3 force components)
+```
+
+Global lookups use names such as `ball1/ball_tx`. Each entry in `lr.objects` has slices into the
+combined arrays and local IDs relative to those slices. A group such as `lr.groups["ball"]`
+spans all its copies. The order of `lr.objects` matches the object axis of `bolt.object_grf(d)`.
+The single-model `bolt.grf(d)` API still returns one vector per world.
+
+Models must agree on gravity unless you set `Scene(..., gravity=(0, -9.81, 0))`.
+Setting `collide_with_others=False` on either object disables contact between the two.
+Ground contact and collisions within each object remain enabled. When editing colliders,
+keep each object's colliders together in scene order and make the same layout changes to
+every copy in a group. Call `bolt.update_colliders(lr)` and refresh any saved layout references.
+
+For a rendered example, run `python -m bolt.tools.scene_demo --model data/models/hamner_model.osim`.

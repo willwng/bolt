@@ -160,7 +160,13 @@ def prepare_contacts(
         geom_body_id: list[int],
         body_parent_ids: list[int],
         ngeom: int,
+        geom_object_id: list[int],
+        object_collides: tuple[bool, ...],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    geom_object_id: the object of each geom's body (-1 for ground). Two geoms of different objects only collide if both
+    objects collide with others (object_collides)
+    """
     # precalculated geom pairs
     geom1, geom2 = np.triu_indices(ngeom, k=1)
     nxn_geom_pair = np.stack((geom1, geom2), axis=1)
@@ -178,7 +184,14 @@ def prepare_contacts(
     # Mask for whether collision is between parent-child
     parent_child_collision = ((bodyid1 == parentid2) & (bodyid1 != 0)) | ((bodyid2 == parentid1) & (bodyid2 != 0))
 
-    nxn_pairid_contact[parent_child_collision | self_collision] = -2
+    # Mask for whether collision is between two objects (not the ground, -1), one of which doesn't collide with others
+    owners = np.asarray(geom_object_id, dtype=int)
+    object1, object2 = owners[geom1], owners[geom2]
+    collides = np.array(object_collides, dtype=bool)
+    excluded_object_collision = ((object1 >= 0) & (object2 >= 0) & (object1 != object2)
+                                 & ~(collides[object1] & collides[object2]))
+
+    nxn_pairid_contact[parent_child_collision | self_collision | excluded_object_collision] = -2
     nxn_pairid_collision = -1 * np.ones(len(geom1), dtype=int)
     include = (nxn_pairid_contact > -2) | (nxn_pairid_collision >= 0)
     nxn_pairid = np.hstack([nxn_pairid_contact.reshape((-1, 1)), nxn_pairid_collision.reshape((-1, 1))])

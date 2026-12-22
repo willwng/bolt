@@ -103,6 +103,37 @@ def _check_solve(m, res: np.ndarray, ref_residual: np.ndarray):
     assert (res <= 2.0 * np.maximum(ref_residual, tol)).all(), f"fiber velocity solve residual up to {res.max():.3g} N"
 
 
+# The scene case: two copies of the model ("agent") AGENT_SPACING (m) apart to the side, where some of their colliders
+# touch, and a ball at BALL_POSITION (tx, ty, tz): between them in front of their shins, touching them in most worlds
+AGENT_SPACING = 0.45
+BALL_POSITION = (0.0, 0.25, 0.5 * AGENT_SPACING)
+
+
+def _pose(lr, q: np.ndarray, pelvis_height: float, scale: float, rng):
+    """
+    The model's pelvis at pelvis_height, its other coordinates perturbed by scale. The scene case: every agent's so,
+    agent a AGENT_SPACING a to the side, and the ball at BALL_POSITION
+    """
+    if not lr.objects:
+        _pose_model(lr.qpos_id_lookup, q, pelvis_height, scale, rng)
+        return
+    for a, agent in enumerate(lr.groups["agent"].copies):
+        lookup, agent_q = agent.qpos_id_lookup, q[:, agent.qpos]
+        _pose_model(lookup, agent_q, pelvis_height, scale, rng)
+        agent_q[:, lookup["pelvis_tz"]] = a * AGENT_SPACING
+    ball = lr.objects["ball"]
+    ball_q = q[:, ball.qpos]
+    ball_q[:] = 0.0
+    for coordinate, value in zip(("ball_tx", "ball_ty", "ball_tz", "ball_quat_w"), BALL_POSITION + (1.0,)):
+        ball_q[:, ball.qpos_id_lookup[coordinate]] = value
+
+
+def _pose_model(qpos_id_lookup: dict, q: np.ndarray, pelvis_height: float, scale: float, rng):
+    q[:, qpos_id_lookup["pelvis_ty"]] = pelvis_height
+    ids = [i for n, i in qpos_id_lookup.items() if not n.startswith("pelvis")]
+    q[:, ids] += scale * rng.standard_normal((q.shape[0], len(ids)))
+
+
 # Coordinates _set_state spreads over a range instead: the point path model's knees, so that its conditional path
 # points are active in some worlds and not in others
 SPREAD_COORDINATES = {POINT_PATH_MODEL: {"knee_angle_r": (-2.0, 0.1), "knee_angle_l": (-2.0, 0.1)}}
@@ -114,9 +145,7 @@ def _set_state(lr, seed: int):
     m, d = lr.model, lr.data
     rng = np.random.default_rng(seed)
     qpos = lr.data.qpos.numpy()
-    qpos[:, lr.qpos_id_lookup["pelvis_ty"]] = STANDING_PELVIS_HEIGHT[lr.test_model] - 0.01
-    ids = [i for n, i in lr.qpos_id_lookup.items() if not n.startswith("pelvis")]
-    qpos[:, ids] += 0.15 * rng.standard_normal((N_WORLDS, len(ids)))
+    _pose(lr, qpos, STANDING_PELVIS_HEIGHT[lr.test_model] - 0.01, 0.15, rng)
     for name, (lo, hi) in SPREAD_COORDINATES.get(lr.test_model, {}).items():
         qpos[:, lr.qpos_id_lookup[name]] = rng.uniform(lo, hi, N_WORLDS)
     d.qpos.assign(qpos.astype(np.float32))
@@ -137,15 +166,22 @@ def _set_state(lr, seed: int):
 
 def _load(n_worlds: int = N_WORLDS, explicit_gravity: bool = True, path: str | None = None,
           implicit: str | None = None, beam: bool = False, name: str = FN_PATH_MODEL,
-          fn_file: str | None = FN_PATH_FILE):
+          fn_file: str | None = FN_PATH_FILE, scene: bool = False):
     """
     The model name, or the copy of FN_PATH_MODEL at path (stateful_contact_model, coupled_model, joint_types_model),
-    with the function-based paths of fn_file (None: none); implicit: an m.opt option to turn on; beam: make the joint
-    types model's gimbal of BEAM_JOINT_COORDINATE a beam (_make_beam). lr.test_model: the model's name
+    with the function-based paths of fn_file (None: none); scene: two copies of it ("agent") and a ball in each world;
+    implicit: an m.opt option to turn on; beam: make the joint types model's gimbal of BEAM_JOINT_COORDINATE a beam
+    (_make_beam). lr.test_model: the model's name
     """
-    lr = bolt.load_model(model_path=path or model_path(name), n_worlds=n_worlds,
-                         integrator=bolt.IntegratorType.EULER_ADAPTIVE, requires_visuals=False,
-                         muscle_fn_path=fn_file, fused=not beam)
+    path = path or model_path(name)
+    integrator = bolt.IntegratorType.EULER_ADAPTIVE
+    if scene:
+        objects = (bolt.SceneObject("agent", path, fn_file, count=2), bolt.SceneObject("ball", model_path("ball")))
+        lr = bolt.load_scene(bolt.Scene(objects), n_worlds=n_worlds, integrator=integrator, requires_visuals=False,
+                             fused=not beam)
+    else:
+        lr = bolt.load_model(model_path=path, n_worlds=n_worlds, integrator=integrator, requires_visuals=False,
+                             muscle_fn_path=fn_file, fused=not beam)
     lr.test_model = name
     lr.model.opt.explicit_gravity = explicit_gravity
     if implicit:
@@ -177,6 +213,23 @@ def extra_bodies_couplers_path(tmp_path_factory, couplers_path) -> str:
 def _check_extra_bodies(m):
     """ More bodies than lanes, with contacts on bodies past the first 32 (a lane's second slot) """
     assert m.nbody > 32 and (m.geom_bodyid.numpy() >= 32).any()
+
+
+def _check_scene(lr):
+    """ The scene case: bodies numbered object by object, not level by level (the sweeps' LEV_BODY), more than 32 """
+    m = lr.model
+    assert list(lr.objects) == ["agent0", "agent1", "ball"] and m.nbody > 32
+    assert not np.array_equal(np.concatenate([lvl.numpy() for lvl in m.body_tree]), np.arange(m.nbody))
+
+
+def _object_contacts(m, d) -> dict[tuple[int, int], int]:
+    """ The number of penetrating contacts between the colliders of each pair of objects, over all worlds """
+    n = min(int(d.nacon.numpy()[0]), d.naconmax)
+    geom, dist = d.contact.geom.numpy()[:n], d.contact.dist.numpy()[:n]
+    objects = np.sort(m.body_objectid.numpy()[m.geom_bodyid.numpy()][geom], axis=1)
+    between = (objects[:, 0] >= 0) & (objects[:, 0] != objects[:, 1]) & (dist < 0.0)
+    pairs, counts = np.unique(objects[between], axis=0, return_counts=True)
+    return {(int(o1), int(o2)): int(count) for (o1, o2), count in zip(pairs, counts)}
 
 
 @pytest.fixture(scope="module")
@@ -215,8 +268,10 @@ def _case_args(case: str, request) -> dict:
     """
     _load's arguments for a test case: FN_PATH_MODEL, or its copy with stateful contacts, couplers, the other joint
     types or more than 32 bodies, or the point path model, or FN_PATH_MODEL or its copy with couplers with point and
-    function paths (by the case's prefix)
+    function paths, or a scene of two copies of FN_PATH_MODEL and a ball (by the case's prefix)
     """
+    if case.startswith("scene"):
+        return {"scene": True}
     if case.startswith("stateful-contacts"):
         return {"path": request.getfixturevalue("stateful_contacts_path")}
     if case.startswith("couplers"):
@@ -323,11 +378,13 @@ def _realized(lr, outputs: list[str], implicit_step_scale: float = 1.0, project:
 
 # --- stages ---
 
-@pytest.mark.parametrize("case", ["model", "joint-types", "extra-bodies"])
+@pytest.mark.parametrize("case", ["model", "joint-types", "extra-bodies", "scene"])
 def test_kinematics(case, request):
     lr = _load(**_case_args(case, request))
     if case == "extra-bodies":
         _check_extra_bodies(lr.model)
+    if case == "scene":
+        _check_scene(lr)
     m, d = lr.model, lr.data
     ref, _ = _realized(lr, KINEMATICS)
     pipeline.get(m, d).kinematics(m, d)
@@ -457,13 +514,17 @@ def test_muscle_passes_write_their_outputs_only(case, request):
     _check(d, ref, fields)
 
 
-@pytest.mark.parametrize("case", ["model", "extra-bodies", "points"])
+@pytest.mark.parametrize("case", ["model", "extra-bodies", "points", "scene"])
 @pytest.mark.parametrize("explicit_gravity", [True, False], ids=["gravity-force", "gravity-acceleration"])
 def test_forces(explicit_gravity, case, request):
+    """ scene: with contacts between the agents, and between the ball and each agent """
     lr = _load(explicit_gravity=explicit_gravity, **_case_args(case, request))
     m, d = lr.model, lr.data
     ref, _ = _realized(lr, FORCES)
     assert int(d.nacon.numpy()[0]) > 0 and np.abs(ref["body_F_contact"]).max() > 0.0, "the test needs contacts"
+    if case == "scene":
+        contacts = _object_contacts(m, d)
+        assert min(contacts.get(pair, 0) for pair in [(0, 1), (0, 2), (1, 2)]) > 0, f"the test needs them: {contacts}"
     pipeline.get(m, d).forces(m, d)
     _check(d, ref, FORCES)
 
@@ -494,7 +555,7 @@ def test_forces_stateful_contacts(stateful_contacts_path):
     _check(d, ref, STATEFUL_FORCES)
 
 
-@pytest.mark.parametrize("case", ["model", "joint-types", "extra-bodies"])
+@pytest.mark.parametrize("case", ["model", "joint-types", "extra-bodies", "scene"])
 @pytest.mark.parametrize("explicit_gravity", [True, False], ids=["gravity-force", "gravity-acceleration"])
 def test_dynamics(explicit_gravity, case, request):
     lr = _load(explicit_gravity=explicit_gravity, **_case_args(case, request))
@@ -620,7 +681,7 @@ def test_stages_skip_done_worlds(case, request):
 
 @pytest.mark.parametrize("case", ["model", "stateful-contacts", "couplers", "couplers-projected", "joint-types",
                                   "extra-bodies", "extra-bodies-couplers-projected", "points", "mixed",
-                                  "mixed-couplers", "mixed-couplers-projected"])
+                                  "mixed-couplers", "mixed-couplers-projected", "scene"])
 def test_fwd_matches_warp(case, request):
     """
     ...-projected: from a state off the couplers, fwd(project=True). points, mixed: the point path model, FN_PATH_MODEL
@@ -706,9 +767,7 @@ def _step_model(implicit: str | None = None, **load_args):
     m, d = lr.model, lr.data
     rng = np.random.default_rng(3)
     q = d.qpos.numpy()
-    q[:, lr.qpos_id_lookup["pelvis_ty"]] = STANDING_PELVIS_HEIGHT[lr.test_model]
-    ids = [i for n, i in lr.qpos_id_lookup.items() if not n.startswith("pelvis")]
-    q[:, ids] += 0.05 * rng.standard_normal((STEP_WORLDS, len(ids)))
+    _pose(lr, q, STANDING_PELVIS_HEIGHT[lr.test_model], 0.05, rng)
     d.qpos.assign(q.astype(np.float32))
     d.world_reset.fill_(True)
     bolt.reset(m, d)
@@ -729,10 +788,11 @@ def _steps(m, d, fused: bool, n: int = 1, dt: float = 0.01) -> dict:
 
 # Each case on its own: the model, the model with stateful contacts, each implicit damping option, the model with
 # couplers, alone and with implicit damping, with the other joint types, and with more than 32 bodies, alone and with
-# couplers; the point path model, and the model with point and function paths, alone and with couplers
+# couplers; the point path model, and the model with point and function paths, alone and with couplers; a scene of two
+# copies of the model and a ball
 STEP_CASES = ["model", "stateful-contacts"] + IMPLICIT + ["couplers", "couplers-implicit_damping", "joint-types",
                                                           "extra-bodies", "extra-bodies-couplers", "points", "mixed",
-                                                          "mixed-couplers"]
+                                                          "mixed-couplers", "scene"]
 
 
 def _check_on_couplers(m, d, s0: dict):
@@ -841,7 +901,7 @@ def test_step_many_steps(implicit):
 
 
 @pytest.mark.parametrize("case", ["model", "stateful-contacts", "couplers", "joint-types", "extra-bodies", "points",
-                                  "mixed-couplers"])
+                                  "mixed-couplers", "scene"])
 def test_step_leaves_state_realized(case, request):
     """
     The step's derivatives and observations are those of a Warp fwd of its final state (the observations by the

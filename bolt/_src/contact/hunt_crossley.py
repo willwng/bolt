@@ -16,6 +16,7 @@ wp.set_module_options({"enable_backward": False})
 def _process_contacts_hc(
         # Model:
         geom_bodyid: wp.array(dtype=int),
+        body_objectid: wp.array(dtype=int),
         # Data in:
         integration_done_in: wp.array(dtype=bool),
         mob_X_GB_in: wp.array2d(dtype=wp.transform),
@@ -36,7 +37,7 @@ def _process_contacts_hc(
         # Data out:
         body_F_contact_out: wp.array2d(dtype=wp.spatial_vector),
         body_C_contact_out: wp.array2d(dtype=wp.spatial_matrix),
-        grf_out: wp.array(dtype=wp.vec3),
+        grf_out: wp.array2d(dtype=wp.vec3),
         geom_cforce_out: wp.array2d(dtype=float),
         body_self_cforce_out: wp.array2d(dtype=float),
         geom_self_cforce_out: wp.array2d(dtype=float)
@@ -139,7 +140,7 @@ def _process_contacts_hc(
     wp.atomic_add(geom_cforce_out[worldid], geom[0], wp.length(force))
     wp.atomic_add(geom_cforce_out[worldid], geom[1], wp.length(force))
 
-    # Same body-group contact (TODO: fix me for if there is ever more than one model)
+    # Contact between bodies (of one object or of two)
     if body1 != 0 and body2 != 0:
         wp.atomic_add(geom_self_cforce_out[worldid], geom[0], wp.abs(f))
         wp.atomic_add(geom_self_cforce_out[worldid], geom[1], wp.abs(f))
@@ -147,11 +148,11 @@ def _process_contacts_hc(
         wp.atomic_add(body_self_cforce_out[worldid], body1, wp.abs(f))
         wp.atomic_add(body_self_cforce_out[worldid], body2, wp.abs(f))
 
-    # Keep track of ground reaction forces
+    # Keep track of each object's ground reaction force
     if body1 == 0:
-        wp.atomic_add(grf_out, worldid, force)
+        wp.atomic_add(grf_out[worldid], body_objectid[body2], force)
     elif body2 == 0:
-        wp.atomic_add(grf_out, worldid, -force)
+        wp.atomic_add(grf_out[worldid], body_objectid[body1], -force)
 
 
 @event_scope
@@ -164,14 +165,14 @@ def contact_forces_hc(m: Model, d: Data, body_F_contact_out: wp.array = None, da
         _process_contacts_hc,
         dim=(d.naconmax),
         inputs=[
-            m.geom_bodyid,
+            m.geom_bodyid, m.body_objectid,
             d.integration_done, d.mob_X_GB, d.body_V_GB, d.nacon, d.contact.dist, d.contact.curvature,
             d.contact.stiffness, d.contact.dissipation, d.contact.transition_velocity, d.contact.worldid,
             d.contact.geom, d.contact.pos, d.contact.frame, d.contact.friction,
             m.opt.implicit_friction_damping and damping_matrices,
         ],
         outputs=[
-            d.body_F_contact if body_F_contact_out is None else body_F_contact_out, d.body_C_contact, d.grf,
+            d.body_F_contact if body_F_contact_out is None else body_F_contact_out, d.body_C_contact, d.object_grf,
             d.geom_cforce, d.body_self_cforce, d.geom_self_cforce
         ],
     )

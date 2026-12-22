@@ -10,6 +10,7 @@ from bolt.loader.converters.python_util import exclusive_scan
 from bolt.loader.converters.python_util import flatten_nested_list
 from bolt.loader.converters.python_util import string_list_to_ordering
 from bolt.loader.model_parser import ParsedModel
+from bolt.loader.model_merge import object_of
 
 
 @dataclass
@@ -28,6 +29,7 @@ class ModelTopology:
     relative_dof_ordering: dict[str, int]  # coordinate name -> dof id relative to its joint
     mob_qpos_adr: list[int]
     mob_dof_adr: list[int]
+    body_object_id: list[int]  # object of each body (-1 for ground)
 
 
 def build_topology(parsed: ParsedModel, render_kinematic_tree: bool) -> ModelTopology:
@@ -46,8 +48,11 @@ def build_topology(parsed: ParsedModel, render_kinematic_tree: bool) -> ModelTop
     if render_kinematic_tree:
         tree.render()  # graphviz is such a great tool
 
-    # Using the kinematic tree, compute a forward ordering
-    tree_ordering = tree.forward_ordering()
+    # Using the kinematic tree, compute a forward ordering. In a scene, each object's bodies are contiguous
+    if parsed.objects:
+        tree_ordering = tree.forward_ordering(root_group=lambda node: object_of(node.name, parsed.objects))
+    else:
+        tree_ordering = tree.forward_ordering()
     ordered_bodies = [node.body for node in tree_ordering]
     ordered_joints = [node.joint for node in tree_ordering]
     ordered_bodies_names = [body.name for body in ordered_bodies]
@@ -82,4 +87,6 @@ def build_topology(parsed: ParsedModel, render_kinematic_tree: bool) -> ModelTop
         relative_dof_ordering=joint_helper.get_relative_dof_ordering_lookup(ordered_joints),
         mob_qpos_adr=mob_qpos_adr,
         mob_dof_adr=mob_dof_adr,
+        body_object_id=[-1] + [object_of(name, parsed.objects) if parsed.objects else 0
+                               for name in ordered_bodies_names[1:]],
     )

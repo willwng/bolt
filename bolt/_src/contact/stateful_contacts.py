@@ -111,6 +111,7 @@ def compute_friction(
 def _process_contacts(
         # Model:
         stl_contact: wp.array(dtype=StatefulContact),
+        body_objectid: wp.array(dtype=int),
         # Data in:
         integration_done_in: wp.array(dtype=bool),
         site_pos_G_in: wp.array2d(dtype=wp.vec3),
@@ -120,7 +121,7 @@ def _process_contacts(
         # Data out:
         stl_contact_state_dot_out: wp.array2d(dtype=wp.vec3),
         body_F_contact_out: wp.array2d(dtype=wp.spatial_vector),
-        grf_out: wp.array(dtype=wp.vec3)
+        grf_out: wp.array2d(dtype=wp.vec3)
 ):
     worldid, conid = wp.tid()
     if integration_done_in[worldid]:
@@ -201,8 +202,8 @@ def _process_contacts(
     # Apply force to body
     X_GB = mob_X_GB_in[worldid, bodyid]
     wp.atomic_add(body_F_contact_out[worldid], bodyid, math.apply_force_to_body_point(X_GB, station_B, f_G))
-    # Update GRF
-    wp.atomic_add(grf_out, worldid, f_G)
+    # Update the object's GRF
+    wp.atomic_add(grf_out[worldid], body_objectid[bodyid], f_G)
 
 
 @event_scope
@@ -226,10 +227,10 @@ def contact_forces(m: Model, d: Data, body_F_contact_out: wp.array = None, stl_c
             _process_contacts,
             dim=(d.nworld, m.nstlcontact),
             inputs=[
-                m.stl_contact,
+                m.stl_contact, m.body_objectid,
                 d.integration_done, d.site_pos_G, d.site_vel_G, d.mob_X_GB, d.stl_contact_state,
             ],
             outputs=[d.stl_contact_state_dot if stl_contact_state_dot_out is None else stl_contact_state_dot_out,
-                     d.body_F_contact if body_F_contact_out is None else body_F_contact_out, d.grf]
+                     d.body_F_contact if body_F_contact_out is None else body_F_contact_out, d.object_grf]
         )
     return
