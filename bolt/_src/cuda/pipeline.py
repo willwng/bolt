@@ -13,7 +13,7 @@ from ..contact import hunt_crossley
 from ..contact import stateful_contacts
 from ..dynamics import acceleration
 from ..dynamics import actuators
-from ..integrate import common
+from ..integrate import adaptive_common, common
 from ..kinematics import position
 from ..kinematics import velocity
 from . import args
@@ -101,12 +101,12 @@ BOLT_STAGE(model) bolt_kin_dyn_proj(const __grid_constant__ bolt::KinArgs a, int
 
 
 def integrator_options(m) -> tuple:
-    """ The adaptive Euler options the kernels bake in (namespace imodel): the linearly implicit fiber update """
-    return (common.linearly_implicit_fibers(m),)
+    """Integrator and muscle options baked into the generated CUDA code."""
+    return (common.linearly_implicit_fibers(m), m.opt.activation_type, m.opt.contraction_type)
 
 
 def _integrator_source(options: tuple) -> str:
-    (fibers,) = options
+    fibers = options[0]
     return "\n".join(["namespace imodel {  // the adaptive Euler options (pipeline.integrator_options)",
                       f"constexpr bool LINEARLY_IMPLICIT_FIBERS = {'true' if fibers else 'false'};",
                       "}  // namespace imodel"])
@@ -157,7 +157,7 @@ class FusedPipeline:
         self._dyn = {False: module.kernel("bolt_dyn", dyn), True: module.kernel("bolt_dyn_obs", dyn)}
         # What the attempts read of the fiber states' derivatives beyond their values (bolt::FiberStep, 3 words per
         # muscle), from the muscle kernel's dynamics pass: only for the options that need it
-        (fibers,) = self.integrator_options
+        fibers = self.integrator_options[0]
         self.fiber_step = wp.zeros((d.nworld, m.nmuscle, 3) if fibers else 0, dtype=wp.float32, device=self.device)
         self._muscles = {(True, True): module.kernel("bolt_muscles", stage),
                          (True, False): module.kernel("bolt_muscles_dyn", stage),
@@ -184,6 +184,10 @@ class FusedPipeline:
         # the ones the dynamics and the integrator used
         self._contact_scratch = wp.zeros_like(d.body_F_contact)
         self._stl_contact_state_dot_scratch = wp.zeros_like(d.stl_contact_state_dot)
+        # A captured graph holds the module and raw pointers to these allocations.
+        # Keep them together across cache eviction without retaining the pipeline.
+        module.scratch = (self._attempt_scratch, self._contact_scratch,
+                          self._stl_contact_state_dot_scratch, self.fiber_step)
 
     # --- stages ---
 
@@ -207,8 +211,10 @@ class FusedPipeline:
         point paths body_F_muscle). observations: the outputs only the user API and post-processing read (moment arms,
         the point paths' as compute_muscle_moments writes them; infos, force parts)
         """
-        self._launch(self._muscles[(dynamics, observations)], self.muscle.worlds_per_block, d,
-                     args.pack(args.MUS, m, d, self), d.nworld)
+        warps = self.muscle.worlds_per_block
+        worlds = 1 if dynamics and not observations and self.muscle.split_limit else warps
+        self._muscles[(dynamics, observations)].launch((d.nworld + worlds - 1) // worlds, 32 * warps,
+                                                       [args.pack(args.MUS, m, d, self), d.nworld])
 
     def forces(self, m, d, observations: bool = True):
         """
@@ -279,17 +285,17 @@ class FusedPipeline:
         stateful_contacts.contact_forces(m, d, body_F_contact_out=self._contact_scratch,
                                          stl_contact_state_dot_out=self._stl_contact_state_dot_scratch)
 
-    def step(self, m, d):
-        """ step.step: adaptive Euler from d.time to d.next_time, then the observations of the final state """
-        self.fwd(m, d, observe=False)  # the inputs (excitations, applied forces) may have changed since the last step
-        d.integration_done.zero_()
-        d.steps_attempted.zero_()
-        d.nintegrating.fill_(d.nworld)
+    def step(self, m, d, *, continuing=False, observe=True):
+        """Reuse the preceding projected endpoint only inside an unchanged-input rollout."""
+        adaptive_common.begin_step(d, continuing)
+        if not continuing:
+            self.fwd(m, d, observe=False)
         wp.capture_while(d.nintegrating, while_body=self._attempt, m=m, d=d)
         self._step_done.launch((d.nworld + _INT_BLOCK - 1) // _INT_BLOCK, _INT_BLOCK,
                                [args.pack(args.INT, m, d, self), self._attempt_scratch, d.nworld])
         d.integration_done.zero_()
-        self.observe(m, d)
+        if observe:
+            self.observe(m, d)
 
     def _attempt(self, m, d):
         """ euler_adaptive.attempt_adaptive_step: one attempt of every world still integrating """

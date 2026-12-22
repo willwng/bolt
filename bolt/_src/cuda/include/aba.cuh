@@ -57,7 +57,7 @@ template <int ND> __device__ inline void store_cols_6n(const typename DofMat<ND>
 // inertia._articulated_inertia_body after the children were added to P: P+, and G, DI stored by column (DI: ND^2
 // floats, see store_nn). armature, damping: the dofs'. IMPLICIT_DAMPING (m.opt.implicit_damping) adds h damping to
 // D's diagonal after the armature
-template <int ND, bool IMPLICIT_DAMPING>
+template <int ND, bool IMPLICIT_DAMPING, bool PROPAGATE = true>
 __device__ inline ArticulatedInertia abi_body(const ArticulatedInertia& P, const spatial_vector* __restrict__ H_cols,
                                               const float* armature, const float* damping, float h,
                                               spatial_vector* G_out, float* DI_out) {
@@ -82,6 +82,10 @@ __device__ inline ArticulatedInertia abi_body(const ArticulatedInertia& P, const
     }
     mnn DI = invert(D);
     m6n G = wp::mul(PH, DI);
+    store_cols_6n<ND>(G, G_out);
+    store_nn<ND>(DI, DI_out);
+    // Ground never consumes P+. Keep G and DI for the outward sweep.
+    if constexpr (!PROPAGATE) return P;
     mat66 G_PH_T = wp::mul(G, wp::transpose(PH));
     mat33 inertia, mass_moment, unused, mass;
     extract_33_blocks(G_PH_T, inertia, mass_moment, unused, mass);
@@ -92,8 +96,6 @@ __device__ inline ArticulatedInertia abi_body(const ArticulatedInertia& P, const
     ArticulatedInertia PPlus = articulated_sub(P, GPH);
     PPlus.M = symmetrize(PPlus.M);
     PPlus.J = symmetrize(PPlus.J);
-    store_cols_6n<ND>(G, G_out);
-    store_nn<ND>(DI, DI_out);
     return PPlus;
 }
 

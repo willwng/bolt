@@ -1,0 +1,71 @@
+<OpenSimDocument Version="40600">
+  <Model name="free_body">
+    <Ground name="ground"/>
+    <gravity>0 -9.80665 0</gravity>
+    <BodySet name="bodyset">
+      <objects>
+        <Body name="ball">
+          <mass>0.43</mass>
+          <mass_center>0 0 0</mass_center>
+          <inertia>0.00347 0.00347 0.00347 0 0 0</inertia>
+        </Body>
+      </objects>
+    </BodySet>
+    <JointSet name="jointset">
+      <objects>
+        <CustomJoint name="free">
+          <socket_parent_frame>/ground</socket_parent_frame>
+          <socket_child_frame>/bodyset/ball</socket_child_frame>
+          <coordinates>
+            <Coordinate name="ball_rx"/>
+            <Coordinate name="ball_ry"/>
+            <Coordinate name="ball_rz"/>
+            <Coordinate name="ball_tx"/>
+            <Coordinate name="ball_ty"/>
+            <Coordinate name="ball_tz"/>
+          </coordinates>
+          <SpatialTransform>
+            <TransformAxis name="rotation1">
+              <coordinates>ball_rx</coordinates>
+              <axis>1 0 0</axis>
+              <LinearFunction name="function"><coefficients>1 0</coefficients></LinearFunction>
+            </TransformAxis>
+            <TransformAxis name="rotation2">
+              <coordinates>ball_ry</coordinates>
+              <axis>0 1 0</axis>
+              <LinearFunction name="function"><coefficients>1 0</coefficients></LinearFunction>
+            </TransformAxis>
+            <TransformAxis name="rotation3">
+              <coordinates>ball_rz</coordinates>
+              <axis>0 0 1</axis>
+              <LinearFunction name="function"><coefficients>1 0</coefficients></LinearFunction>
+            </TransformAxis>
+            <TransformAxis name="translation1">
+              <coordinates>ball_tx</coordinates>
+              <axis>1 0 0</axis>
+              <LinearFunction name="function"><coefficients>1 0</coefficients></LinearFunction>
+            </TransformAxis>
+            <TransformAxis name="translation2">
+              <coordinates>ball_ty</coordinates>
+              <axis>0 1 0</axis>
+              <LinearFunction name="function"><coefficients>1 0</coefficients></LinearFunction>
+            </TransformAxis>
+            <TransformAxis name="translation3">
+              <coordinates>ball_tz</coordinates>
+              <axis>0 0 1</axis>
+              <LinearFunction name="function"><coefficients>1 0</coefficients></LinearFunction>
+            </TransformAxis>
+          </SpatialTransform>
+        </CustomJoint>
+      </objects>
+    </JointSet>
+    <ContactGeometrySet name="contactgeometryset">
+      <objects>
+        <ContactSphere name="sphere">
+          <socket_frame>/bodyset/ball</socket_frame>
+          <radius>0.11</radius>
+        </ContactSphere>
+      </objects>
+    </ContactGeometrySet>
+  </Model>
+</OpenSimDocument>

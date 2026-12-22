@@ -22,6 +22,7 @@ from bolt.types import ContractionType
 
 from . import skeleton_spec
 
+SPLIT_WORLDS_PER_SM = 8
 WORLDS_PER_BLOCK = 4  # at most: fewer when a world's shared memory (_shared_bytes) would exceed SHARED_BUDGET
 SHARED_BUDGET = 40 * 1024  # bytes of shared memory per block (the kernel static_asserts the 48 KiB limit)
 
@@ -80,6 +81,7 @@ class MuscleSpec:
     order: tuple  # the muscles in the order the dynamics pass contracts them: the elastic tendons first
     pt: PointPathSpec = PointPathSpec()
     worlds_per_block: int = WORLDS_PER_BLOCK
+    split_limit: int = 0  # -1 for always, 0 for never, otherwise the active world threshold
 
     def key(self) -> str:
         return hashlib.sha256(repr(self).encode()).hexdigest()[:16]
@@ -136,6 +138,10 @@ def spec_from_model(m, d) -> MuscleSpec:
     wpb = WORLDS_PER_BLOCK
     if pt.muscles:
         wpb = max(1, min(wpb, SHARED_BUDGET // _shared_bytes(nm, m.nq, len(entries), pt)))
+    # Four warps per world shorten the adaptive tail. When enough worlds are
+    # active to saturate the GPU, sharing a block improves throughput instead.
+    # Specialize small batches to remove the dense path and its register cost.
+    limit = SPLIT_WORLDS_PER_SM * d.qpos.device.sm_count if not pt.muscles and nm > 32 else 0
     return MuscleSpec(
         nmuscle=nm, nq=m.nq,
         activation_dgf=m.opt.activation_type == ActivationType.DGF,
@@ -147,7 +153,7 @@ def spec_from_model(m, d) -> MuscleSpec:
         qf_muscle=tuple(mid for mid, _ in entries),
         order=tuple(int(x) for x in np.argsort(m.muscle_metadata.numpy()["ignore_tendon_compliance"], kind="stable")),
         pt=pt,
-        worlds_per_block=wpb,
+        worlds_per_block=wpb, split_limit=-1 if limit and d.nworld <= limit else limit,
     )
 
 
@@ -270,14 +276,14 @@ def poly_evaluator(dimension: int, order: int) -> str:
     return "\n".join(lines)
 
 
-def _tasks(spec: MuscleSpec) -> list[list[tuple[int, int]]]:
+def _tasks(spec: MuscleSpec, worlds: int) -> list[list[tuple[int, int]]]:
     """ Per warp of a block, its share of the function paths: (group, first item) per 32 consecutive items of a group,
     whose item j is muscle j % len(muscles) of the block's world j // len(muscles). The warps get the tasks longest
     first, each to the least loaded one (a task costs its polynomial's terms * (dimension + 1)) """
     tasks = []
     for g, (dim, order, ids) in enumerate(spec.groups):
         cost = nterms(dim, order) * (dim + 1)
-        tasks += [(cost, g, i0) for i0 in range(0, len(ids) * spec.worlds_per_block, 32)]
+        tasks += [(cost, g, i0) for i0 in range(0, len(ids) * worlds, 32)]
     load = [0] * spec.worlds_per_block
     out = [[] for _ in range(spec.worlds_per_block)]
     for cost, g, i0 in sorted(tasks, key=lambda x: -x[0]):
@@ -287,17 +293,19 @@ def _tasks(spec: MuscleSpec) -> list[list[tuple[int, int]]]:
     return out
 
 
-def _fn_paths(spec: MuscleSpec) -> str:
+def _fn_paths(spec: MuscleSpec, *, split: bool = False) -> str:
     """ The function paths, task by task (_tasks), a lane per path. Group g's table mmodel::FN{g}: per muscle k of the
     group (interleaved, row r at r * len(muscles) + k), its id, then its coordinates, then its force entries'
     positions; its coefficients mmodel::FNC{g} """
+    worlds = 1 if split else spec.worlds_per_block
+    name = "fn_paths_split" if split else "fn_paths"
     lines = ["template <bool OBS>",
-             "__device__ void bolt::fn_paths(const MusArgs& a, int w0, int warp, int lane, MusShared* sh) {"]
-    for x, tasks in enumerate(_tasks(spec)):
+             "__device__ void bolt::" + name + "(const MusArgs& a, int w0, int warp, int lane, MusShared* sh) {"]
+    for x, tasks in enumerate(_tasks(spec, worlds)):
         lines.append(f"    if (warp == {x}) {{")
         for g, i0 in tasks:
             dim, order, ids = spec.groups[g]
-            n, items = len(ids), len(ids) * spec.worlds_per_block
+            n, items = len(ids), len(ids) * worlds
             cond = f"item < {items} && " if i0 + 32 > items else ""
             lines += [
                 f"        {{  // dimension {dim}, order {order}: items {i0}.. of {items}",
@@ -354,6 +362,7 @@ def generate_source(spec: MuscleSpec) -> str:
         "#include \"builtin.h\"",
         "namespace mmodel {",
         f"constexpr int NM = {s.nmuscle}, NQ = {s.nq}, NFNE = {s.qf_adr[-1]}, WPB = {s.worlds_per_block};",
+        f"constexpr int SPLIT_LIMIT = {s.split_limit};",
         f"constexpr bool ACTIVATION_DGF = {'true' if s.activation_dgf else 'false'};",
         _arr("int", "QF_ADR", s.qf_adr),
         _arr("int", "QF_MUSCLE", s.qf_muscle),
@@ -368,4 +377,6 @@ def generate_source(spec: MuscleSpec) -> str:
     lines += ["}  // namespace mmodel", "#include \"muscle_kernel.cuh\"", "namespace bolt {"]
     lines += [poly_evaluator(dim, order) for dim, order in pairs]
     lines += ["}  // namespace bolt", _fn_paths(s)]
+    if s.split_limit:
+        lines.append(_fn_paths(s, split=True))
     return "\n".join(lines) + "\n"

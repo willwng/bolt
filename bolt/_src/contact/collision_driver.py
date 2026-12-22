@@ -14,6 +14,8 @@
 # limitations under the License.
 # ==============================================================================
 
+import functools
+
 import warp as wp
 
 from bolt.consts import BOLT_MAXVAL
@@ -224,7 +226,8 @@ def _obb_filter(
     return True
 
 
-def _broadphase_filter(m: Model):
+@functools.cache
+def _broadphase_filter():
     @wp.func
     def func(
             # Model:
@@ -309,6 +312,7 @@ def _add_geom_pair(
     collision_worldid_out[pairid] = worldid
 
 
+@functools.cache
 def _nxn_broadphase(broadphase_filter):
     @wp.kernel(module="unique", enable_backward=False)
     def kernel(
@@ -369,7 +373,7 @@ def broadphase(m: Model, d: Data):
     The initial list of pairs is filtered at model creation time to exclude pairs based on
     `contype`/`conaffinity`, parent-child relationships, and explicit `<exclude>` tags.
     """
-    broadphase_filter = _broadphase_filter(m)
+    broadphase_filter = _broadphase_filter()
     launch(
         _nxn_broadphase(broadphase_filter),
         dim=(d.nworld, m.nxn_geom_pair_filtered.shape[0]),

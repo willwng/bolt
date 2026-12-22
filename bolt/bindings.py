@@ -157,6 +157,9 @@ def update_colliders(load_result: ModelLoadResult):
     if m.opt.fused:  # the fused force kernel bakes in the geom pairs
         from bolt._src.cuda import pipeline
         pipeline.rebuild(m, d)
+    # The fast step path assumes the current configuration is fully realized.
+    from bolt._src.pipeline import forward
+    forward.fwd(m, d)
     return
 
 
@@ -288,7 +291,7 @@ def get_dof_adr(m: Model, body_id: int) -> torch.Tensor:
 
 
 def get_qpos_num(m: Model, body_id: int) -> torch.Tensor:
-    mob_qpos_num = wp.to_torch(m.mob_dofnum)
+    mob_qpos_num = wp.to_torch(m.mob_qposnum)
     return mob_qpos_num[body_id]
 
 

@@ -621,19 +621,20 @@ template <bool OBS, bool PROJECT = false> __device__ inline void kin_kernel(cons
 
 // --- dynamics ---
 
+template <int N> constexpr bool has_dof_count = (model::DOF_MASK & (1u << N)) != 0;
+template <int N> constexpr bool propagate = (model::CHILD_DOF_MASK & (1u << N)) != 0;
+
 // One body's ABI step, dispatched on its dof count (h: the implicit damping's step)
 __device__ inline ArticulatedInertia abi_dispatch(int ndof, const ArticulatedInertia& P, const spatial_vector* H,
                                                   const float* arm, const float* damp, float h, spatial_vector* G,
                                                   float* DI) {
     constexpr bool ID = model::IMPLICIT_DAMPING;
-    switch (ndof) {
-        case 1: return abi_body<1, ID>(P, H, arm, damp, h, G, DI);
-        case 2: return abi_body<2, ID>(P, H, arm, damp, h, G, DI);
-        case 3: return abi_body<3, ID>(P, H, arm, damp, h, G, DI);
-        case 4: return abi_body<4, ID>(P, H, arm, damp, h, G, DI);
-        case 6: return abi_body<6, ID>(P, H, arm, damp, h, G, DI);
-        default: return abi_body_nodof(P);
-    }
+    if (has_dof_count<1> && ndof == 1) return abi_body<1, ID, propagate<1>>(P, H, arm, damp, h, G, DI);
+    if (has_dof_count<2> && ndof == 2) return abi_body<2, ID, propagate<2>>(P, H, arm, damp, h, G, DI);
+    if (has_dof_count<3> && ndof == 3) return abi_body<3, ID, propagate<3>>(P, H, arm, damp, h, G, DI);
+    if (has_dof_count<4> && ndof == 4) return abi_body<4, ID, propagate<4>>(P, H, arm, damp, h, G, DI);
+    if (has_dof_count<6> && ndof == 6) return abi_body<6, ID, propagate<6>>(P, H, arm, damp, h, G, DI);
+    return abi_body_nodof(P);
 }
 
 // inertia._initialize_articulated_inertia's implicit contact damping: the body's contact damping matrix scaled by the
@@ -651,29 +652,24 @@ __device__ inline ArticulatedInertia contact_damping_inertia(float h, const mat6
 __device__ inline spatial_vector inward_dispatch(int ndof, const spatial_vector& z, const float* f,
                                                  const spatial_vector* H, const spatial_vector* G,
                                                  spatial_vector& eps) {
-    switch (ndof) {
-        case 1: return udot_inward<1>(z, f, H, G, eps);
-        case 2: return udot_inward<2>(z, f, H, G, eps);
-        case 3: return udot_inward<3>(z, f, H, G, eps);
-        case 4: return udot_inward<4>(z, f, H, G, eps);
-        case 6: return udot_inward<6>(z, f, H, G, eps);
-        default:
-            eps = spatial_vector();
-            return z;
-    }
+    if (has_dof_count<1> && ndof == 1) return udot_inward<1>(z, f, H, G, eps);
+    if (has_dof_count<2> && ndof == 2) return udot_inward<2>(z, f, H, G, eps);
+    if (has_dof_count<3> && ndof == 3) return udot_inward<3>(z, f, H, G, eps);
+    if (has_dof_count<4> && ndof == 4) return udot_inward<4>(z, f, H, G, eps);
+    if (has_dof_count<6> && ndof == 6) return udot_inward<6>(z, f, H, G, eps);
+    eps = spatial_vector();
+    return z;
 }
 
 __device__ inline spatial_vector outward_dispatch(int ndof, const spatial_vector& APlus, const spatial_vector& eps,
                                                   const spatial_vector& a, const spatial_vector* H,
                                                   const spatial_vector* G, const float* DI, float* udot) {
-    switch (ndof) {
-        case 1: return udot_outward<1>(APlus, eps, a, H, G, DI, udot);
-        case 2: return udot_outward<2>(APlus, eps, a, H, G, DI, udot);
-        case 3: return udot_outward<3>(APlus, eps, a, H, G, DI, udot);
-        case 4: return udot_outward<4>(APlus, eps, a, H, G, DI, udot);
-        case 6: return udot_outward<6>(APlus, eps, a, H, G, DI, udot);
-        default: return wp::add(APlus, a);  // H udot = 0 (math.load_mat66 of no columns)
-    }
+    if (has_dof_count<1> && ndof == 1) return udot_outward<1>(APlus, eps, a, H, G, DI, udot);
+    if (has_dof_count<2> && ndof == 2) return udot_outward<2>(APlus, eps, a, H, G, DI, udot);
+    if (has_dof_count<3> && ndof == 3) return udot_outward<3>(APlus, eps, a, H, G, DI, udot);
+    if (has_dof_count<4> && ndof == 4) return udot_outward<4>(APlus, eps, a, H, G, DI, udot);
+    if (has_dof_count<6> && ndof == 6) return udot_outward<6>(APlus, eps, a, H, G, DI, udot);
+    return wp::add(APlus, a);  // H udot = 0
 }
 
 // The dynamics' warps: DYN_WPW worlds each (DYN_LPW lanes per world), so the level sweeps, a few bodies wide, keep more
@@ -752,8 +748,6 @@ __device__ inline void dyn_world(const DynArgs& a, int w, int j, DynShared& s, f
     for_levels_down(1, [&](int l) {
         for_level_bodies(l, j, [&](const DynBody& y) {
             const int bw = w * model::NB + y.b, dadr = y.dadr;
-            const vec3 phi = a.mob_phi[bw];
-            const spatial_vector coriolis = a.mob_coriolis_acc[bw], gyro = a.body_gyro_force[bw], F = a.body_F[bw];
             ArticulatedInertia P = spatial_to_articulated(a.body_Mk_G[bw]);
             if constexpr (model::IMPLICIT_FRICTION_DAMPING)
                 P = articulated_add(P, contact_damping_inertia(h, a.body_C_contact[bw]));
@@ -761,15 +755,16 @@ __device__ inline void dyn_world(const DynArgs& a, int w, int j, DynShared& s, f
                 P = articulated_add(P, s.PPlus[(l + 1) & 1][model::CHILD_I[ch]]);
             ArticulatedInertia PPlus = abi_dispatch(y.ndof, P, s.H + dadr, a.dof_armature + dadr, a.dof_damping + dadr,
                                                     h, s.G + dadr, s.DI + y.diadr);
-            s.PPlus[l & 1][y.i] = articulated_shift(PPlus, phi);
-            spatial_vector c = wp::add(articulated_mul(P, coriolis), gyro);
+            const vec3 phi = a.mob_phi[bw];
+            if (l > 1) s.PPlus[l & 1][y.i] = articulated_shift(PPlus, phi);
+            spatial_vector c = wp::add(articulated_mul(P, a.mob_coriolis_acc[bw]), a.body_gyro_force[bw]);
             if (OBSERVE) a.body_articulated_centrifugal_force[bw] = c;
-            spatial_vector z = wp::sub(c, F);
+            spatial_vector z = wp::sub(c, a.body_F[bw]);
             for (int ch = y.ch_begin; ch < y.ch_end; ++ch) z = wp::add(z, s.zPlus[(l + 1) & 1][model::CHILD_I[ch]]);
             spatial_vector eps;
             spatial_vector zPlus = inward_dispatch(y.ndof, z, s.eps + dadr, s.H + dadr, s.G + dadr, eps);
             store_eps(s.eps + dadr, y.ndof, eps);
-            s.zPlus[l & 1][y.i] = multiply_phi(phi, zPlus);
+            if (l > 1) s.zPlus[l & 1][y.i] = multiply_phi(phi, zPlus);
         });
     });
 
@@ -816,7 +811,7 @@ __device__ inline void dyn_world(const DynArgs& a, int w, int j, DynShared& s, f
                     spatial_vector eps;
                     spatial_vector zPlus = inward_dispatch(y.ndof, z, f, s.H + dadr, s.G + dadr, eps);
                     store_eps(Y_k + dadr, y.ndof, eps);
-                    s.zPlus[l & 1][y.i] = multiply_phi(a.mob_phi[w * model::NB + y.b], zPlus);
+                    if (l > 1) s.zPlus[l & 1][y.i] = multiply_phi(a.mob_phi[w * model::NB + y.b], zPlus);
                 });
             });
             for_levels(1, [&](int l) {

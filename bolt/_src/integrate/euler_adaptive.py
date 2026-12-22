@@ -181,6 +181,6 @@ def attempt_adaptive_step(m: Model, d: Data):
 
 
 @event_scope
-def integrate(m: Model, d: Data):
+def integrate(m: Model, d: Data, continuing: bool = False):
     """ Steps from d.time to d.next_time using adaptive Euler. """
-    adaptive_common.integrate_adaptive(m, d, attempt_adaptive_step)
+    adaptive_common.integrate_adaptive(m, d, attempt_adaptive_step, continuing)

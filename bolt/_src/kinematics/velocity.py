@@ -12,7 +12,10 @@ from . import mobilizers
 wp.set_module_options({"enable_backward": False})
 
 
-@wp.kernel
+# Keep N(q) specialization independent of the other velocity kernels.
+# Warp 1.17 can otherwise reuse a module with a stale qdot symbol when
+# switching between models and launch block sizes in one process.
+@wp.kernel(module="unique", enable_backward=False)
 def _calc_q_dot(
         # Model:
         mob_type: wp.array(dtype=int),

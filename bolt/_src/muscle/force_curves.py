@@ -253,14 +253,15 @@ def calc_damped_norm_fiber_velocity(
         df_d_dlceNdt = f_iso * (a * fal * fvDer + beta)
         derr_d_dlceNdt = df_d_dlceNdt * cos_phi
 
-        if wp.abs(err) > tol and wp.abs(derr_d_dlceNdt) > consts.BOLT_SIG_REAL:
-            delta = -err / derr_d_dlceNdt
-            dlceN_dt = dlceN_dt + delta
-        elif wp.abs(derr_d_dlceNdt) < consts.BOLT_SIG_REAL:
-            # Perturb the solution if we lost rank: shouldn't happen
-            perturbation = 2.0 * wp.randf(state[0]) - 1.0
-            wp.atomic_add(state, 0, wp.uint32(1))
-            dlceN_dt = dlceN_dt + perturbation * 0.05
+        if wp.abs(err) <= tol:
+            break
+        if wp.abs(derr_d_dlceNdt) > consts.BOLT_SIG_REAL:
+            dlceN_dt -= err / derr_d_dlceNdt
+        else:
+            # The damped curve is increasing. Step toward its root deterministically.
+            dlceN_dt -= wp.sign(err) * 0.05
         i += 1
 
+    if i == max_iter:
+        fv, _ = calc_active_fiber_force_velocity(dlceN_dt, contraction_type)
     return dlceN_dt, fv

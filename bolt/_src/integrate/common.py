@@ -54,6 +54,26 @@ def _next_position(
 
 
 @wp.kernel
+def _rk_position(
+        mob_type: wp.array(dtype=int),
+        qadr: wp.array(dtype=int),
+        nq: wp.array(dtype=int),
+        done: wp.array(dtype=bool),
+        qdot: wp.array2d(dtype=float),
+        h: wp.array(dtype=float),
+        scale: float,
+        qpos: wp.array2d(dtype=float),
+):
+    w, b = wp.tid()
+    if done[w]:
+        return
+    start = qadr[b]
+    for i in range(nq[b]):
+        qpos[w, start + i] += h[w] * scale * qdot[w, start + i]
+    mobilizers.ensure_valid_qpos(mob_type[b], start, qpos[w])
+
+
+@wp.kernel
 def _next_velocity(
         # Data in:
         integration_done_in: wp.array(dtype=bool),
@@ -247,30 +267,30 @@ def _next_stl_contact_state(
 def _next_time(
         # Data in:
         integration_done_in: wp.array(dtype=bool),
-        time_in: wp.array(dtype=float),
+        time_in: wp.array(dtype=wp.float64),
         actual_step_size_in: wp.array(dtype=float),
         # In:
         scale: float,
         # Data out:
-        time_out: wp.array(dtype=float),
+        time_out: wp.array(dtype=wp.float64),
 ):
     worldid = wp.tid()
     if integration_done_in[worldid]:
         return
     step_size = actual_step_size_in[worldid] * scale
-    time_out[worldid] = time_in[worldid] + step_size
+    time_out[worldid] = time_in[worldid] + wp.float64(step_size)
 
 
 @wp.kernel
 def _update_fixed_step_size(
         # Data in:
-        time_in: wp.array(dtype=float),
-        next_time_in: wp.array(dtype=float),
+        time_in: wp.array(dtype=wp.float64),
+        next_time_in: wp.array(dtype=wp.float64),
         # Data out:
         actual_step_size_out: wp.array(dtype=float),
 ):
     worldid = wp.tid()
-    actual_step_size_out[worldid] = next_time_in[worldid] - time_in[worldid]
+    actual_step_size_out[worldid] = float(next_time_in[worldid] - time_in[worldid])
     return
 
 
@@ -287,7 +307,7 @@ def advance(
         m: Model,
         d: Data,
         qacc: wp.array,
-        qvel: wp.array,
+        position_rate: wp.array,
         scale: float,
         time_scale: float,
         symplectic: bool = True,
@@ -295,7 +315,8 @@ def advance(
         fiber_gate_scale: float | None = None,
 ):
     """
-    Advance state and time given state derivatives. implicit_fibers (DGF curves): the stiff compliant fibers take the
+    position_rate is qvel for symplectic Euler and the weighted qdot for RK stages.
+    implicit_fibers (DGF curves): the stiff compliant fibers take the
     linearly implicit update of _next_muscle_state_linearly_implicit, which reads the muscle info of the fwd that
     computed the derivatives; it gates on h * fiber_gate_scale (default: scale, the step taken)
     """
@@ -332,15 +353,10 @@ def advance(
             outputs=[d.a_act],
         )
 
-    if m.nstlcontact:
-        launch(
-            _next_stl_contact_state,
-            dim=(d.nworld, m.nstlcontact),
-            inputs=[m.stl_contact, d.integration_done, d.stl_contact_state_dot, d.actual_step_size, scale],
-            outputs=[d.stl_contact_state],
-        )
-
+    # Friction anchors are discrete history. RK stages evaluate against the
+    # last accepted anchor and commit once using the endpoint displacement.
     if symplectic:
+        advance_contacts(m, d, scale)
         launch(
             _next_velocity,
             dim=(d.nworld, m.nv),
@@ -351,15 +367,14 @@ def advance(
             _next_position,
             dim=(d.nworld, m.nbody),
             inputs=[m.mob_type, m.mob_qposadr, m.mob_dofadr, m.mob_dofnum,
-                    d.integration_done, d.qpos, qvel, d.actual_step_size, scale],
+                    d.integration_done, d.qpos, position_rate, d.actual_step_size, scale],
             outputs=[d.qpos],
         )
     else:
         launch(
-            _next_position,
+            _rk_position,
             dim=(d.nworld, m.nbody),
-            inputs=[m.mob_type, m.mob_qposadr, m.mob_dofadr, m.mob_dofnum,
-                    d.integration_done, d.qpos, qvel, d.actual_step_size, scale],
+            inputs=[m.mob_type, m.mob_qposadr, m.mob_qposnum, d.integration_done, position_rate, d.actual_step_size, scale],
             outputs=[d.qpos],
         )
         launch(
@@ -385,3 +400,13 @@ def update_step_size(m: Model, d: Data):
         inputs=[d.time, d.next_time],
         outputs=[d.actual_step_size],
     )
+
+
+def advance_contacts(m: Model, d: Data, scale: float):
+    if m.nstlcontact:
+        launch(
+            _next_stl_contact_state,
+            dim=(d.nworld, m.nstlcontact),
+            inputs=[m.stl_contact, d.integration_done, d.stl_contact_state_dot, d.actual_step_size, scale],
+            outputs=[d.stl_contact_state],
+        )

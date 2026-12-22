@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import threading
+import weakref
 
 import warp as wp
 
@@ -21,6 +22,7 @@ def _cuda():
     with _lock:
         if _lib is None:
             lib = ctypes.CDLL("libcuda.so.1")
+            lib.cuModuleUnload.argtypes = [ctypes.c_void_p]
             lib.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
             lib.cuModuleGetFunction.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p]
             lib.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
@@ -97,10 +99,26 @@ class Kernel:
             values.append(_CTYPES[kind](a))
         params = (ctypes.c_void_p * len(values))(*[ctypes.cast(ctypes.pointer(v), ctypes.c_void_p) for v in values])
         stream = stream or wp.get_stream(self.module.device)
+        # Follow Warp's capture lifetime. A graph can outlive the pipeline cache entry.
+        if stream.is_capturing:
+            from warp._src.context import runtime
+            capture_id = runtime.core.wp_cuda_stream_get_capture_id(stream.cuda_stream)
+            graph = runtime.captures.get(capture_id)
+            if graph is not None:
+                graph._retain_module_exec(self.module)
+            else:
+                # An external capture has no Python owner to attach to. Keep this
+                # module alive until context teardown rather than invalidate it.
+                self.module._release.detach()
         with _Context(self.module.device):
             _check(_cuda().cuLaunchKernel(self.fn, grid, 1, 1, block, 1, 1, self.dynamic_smem,
                                           ctypes.c_void_p(stream.cuda_stream), params, None),
                    f"cuLaunchKernel({self.name})")
+
+
+def _unload(device, handle):
+    with _Context(device):
+        _check(_cuda().cuModuleUnload(handle), "cuModuleUnload")
 
 
 class Module:
@@ -113,6 +131,8 @@ class Module:
         with _Context(device):
             _check(_cuda().cuModuleLoadData(ctypes.byref(handle), self._image), "cuModuleLoadData")
         self.handle = handle
+        self._release = weakref.finalize(self, _unload, device, handle)
+        self._release.atexit = False  # the driver tears down the entire context at exit
 
     def kernel(self, name: str, arg_kinds: tuple[str, ...], dynamic_smem: int = 0) -> Kernel:
         return Kernel(self, name, arg_kinds, dynamic_smem)

@@ -97,6 +97,7 @@ def pack_joints(m: Model, topology: ModelTopology):
     m.mob_type = to_warp_array([joint.mob_type for joint in joints], dtype=int)
     m.mob_qposadr = to_warp_array(topology.mob_qpos_adr, dtype=int)
     m.mob_dofadr = to_warp_array(topology.mob_dof_adr, dtype=int)
+    m.mob_qposnum = to_warp_array([joint.num_coordinates for joint in joints], dtype=int)
     m.mob_dofnum = to_warp_array([joint.num_speeds for joint in joints], dtype=int)
     m.mob_X_PF = to_warp_array([joint.transform_PF for joint in joints], dtype=wp.transform)
     m.mob_X_MB = to_warp_array([joint.transform_MB for joint in joints], dtype=wp.transform)

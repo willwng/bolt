@@ -31,6 +31,7 @@ KIN = [
 
 # bolt::MusArgs (include/muscle_kernel.cuh)
 MUS = [
+    ("d", "nintegrating"),
     ("d", "integration_done"), ("d", "qpos"), ("d", "qdot"), ("d", "m_excitations"), ("d", "m_act"), ("d", "m_state"),
     ("d", "rng_state"),
     ("m", "muscle_metadata"),
@@ -77,7 +78,7 @@ INT = [
     ("d", "m_state_dot"), ("d", "m_act_dot"), ("d", "a_act_dot"), ("d", "a_excitations"), ("d", "qfrc_muscle"),
     ("d", "stl_contact_state"), ("d", "stl_contact_state_dot"),
     ("d", "next_time"), ("d", "step_size"), ("d", "prev_error"), ("d", "step_accepted"), ("d", "steps_attempted"),
-    ("d", "actual_step_size"), ("d", "error"), ("d", "integration_done"),
+    ("d", "actual_step_size"), ("d", "error"), ("d", "integration_done"), ("d", "integration_failed"),
     ("m", "muscle_metadata"), ("m", "actuator_metadata"), ("opt", "qvel_weights"), ("opt", "z_weights"),
     ("m", "stl_contact"),
     ("p", "fiber_step"),

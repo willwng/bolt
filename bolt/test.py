@@ -1,5 +1,6 @@
 import argparse
 
+import numpy as np
 import warp as wp
 
 import bolt
@@ -10,6 +11,8 @@ arg_parser.add_argument("--model", type=str, required=True)
 arg_parser.add_argument("--muscle-functions", type=str)
 arg_parser.add_argument("--nworld", type=int, default=1)
 arg_parser.add_argument("--nstep", type=int, default=1000)
+arg_parser.add_argument("--batch-size", type=int, default=1, help="Launches per sync. Values above 1 disable tracing")
+arg_parser.add_argument("--warmup", type=int, default=0, help="Untimed simulation intervals before benchmarking")
 arg_parser.add_argument("--accuracy", type=float, default=0.1)
 arg_parser.add_argument("--fused", action="store_true")
 arg_parser.add_argument("--recompile", action="store_true")
@@ -33,7 +36,7 @@ def main():
         model_path=args.model,
         n_worlds=args.nworld,
         integrator=bolt.IntegratorType.EULER_ADAPTIVE,
-        requires_visuals=True,
+        requires_visuals=not args.benchmark,
         muscle_fn_path=args.muscle_functions,  # may be None
         render_kinematic_tree=args.tree,
         fused=args.fused,
@@ -95,14 +98,19 @@ def main():
             bolt.increment_next_time(m, d, dt)
             bolt.step(m, d)
 
+        for _ in range(args.warmup):
+            benchmark_fn(m, d, dt)
+            bolt.check_integration(d)
         n_worlds = args.nworld
         n_steps = args.nstep
         res = benchmark(fn=benchmark_fn,
                         m=m, d=d, dt=dt, nstep=n_steps,
-                        event_trace=True, measure_alloc=True)
+                        event_trace=args.batch_size == 1, measure_alloc=args.batch_size == 1,
+                        batch_size=args.batch_size)
         jit_time, run_time, trace, nacon, nsuccess = res
         steps = n_worlds * n_steps
 
+        attempts = np.percentile(d.steps_attempted.numpy(), [50, 95, 99, 100])
         print(f"""
         Summary for {n_worlds} parallel rollouts
 
@@ -111,8 +119,10 @@ def main():
         Total steps per second: {steps / run_time:,.0f}
         Total realtime factor: {steps * dt / run_time:,.2f} x
         Total time per step: {1e9 * run_time / steps:.2f} ns
+        Last interval attempts per world (p50, p95, p99, max): {attempts}
         Total converged worlds: {nsuccess} / {d.nworld}""")
-        print_trace(trace, 0, steps)
+        if trace:
+            print_trace(trace, 0, steps)
 
 
 if __name__ == "__main__":

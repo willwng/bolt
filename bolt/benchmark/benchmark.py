@@ -37,13 +37,14 @@ def _sum(stack1, stack2):
 
 
 def benchmark(
-        fn: Callable[[Model, Data, float, float], None],
+        fn: Callable[[Model, Data, float], None],
         m: Model,
         d: Data,
         dt: float,
         nstep: int,
         event_trace: bool = False,
         measure_alloc: bool = False,
+        batch_size: int = 1,
 ) -> Tuple[float, float, dict, list, int]:
     """Benchmark a function of Model and Data.
 
@@ -54,19 +55,23 @@ def benchmark(
       dt: Timestep.
       nstep: Number of timesteps.
       event_trace: If True, time routines decorated with @event_scope.
-      measure_alloc: If True, record number of contacts and constraints.
+      measure_alloc: Record contact and candidate counts per step.
+      batch_size: Graph launches between synchronizations. Use 1 for per-step diagnostics.
 
     Returns:
       - Time to JIT fn.
       - Total time to run the benchmark.
       - Trace.
-      - Number of contacts.
-      - Number of constraints.
-      - Number of solver iterations.
-      - Number of converged worlds.
+      - Peak of candidate and contact counts for each measured step.
+      - Number of finite worlds that completed the requested duration.
     """
+    if batch_size < 1 or nstep < 1:
+        raise ValueError("nstep and batch_size must be positive")
+    if batch_size != 1 and (event_trace or measure_alloc):
+        raise ValueError("Per-step traces and allocation counts require batch_size=1")
     trace = {}
-    nacon, nefc = [], []
+    nacon = []
+    start_time = d.time.numpy().copy()
 
     with bolt.EventTracer(enabled=event_trace) as tracer:
         # capture the whole function as a CUDA graph
@@ -78,17 +83,18 @@ def benchmark(
 
         graph = capture.graph
 
-        time_vec = np.zeros(nstep)
-        for i in tqdm(range(nstep)):
+        run_duration = 0.0
+        for i in tqdm(range(0, nstep, batch_size)):
             with wp.ScopedStream(wp.get_stream()):
                 wp.synchronize()
 
                 run_beg = time.perf_counter()
-                wp.capture_launch(graph)
+                for _ in range(min(batch_size, nstep - i)):
+                    wp.capture_launch(graph)
                 wp.synchronize()
                 run_end = time.perf_counter()
 
-            time_vec[i] = run_end - run_beg
+            run_duration += run_end - run_beg
             if trace:
                 trace = _sum(trace, tracer.trace())
             else:
@@ -97,8 +103,13 @@ def benchmark(
                 nacon.append(
                     np.max([d.nacon.numpy()[0], d.ncollision.numpy()[0]]))
 
-        nsuccess = np.sum(~np.any(np.isnan(d.qpos.numpy()), axis=1))
-        run_duration = np.sum(time_vec)
+        complete = np.isclose(d.time.numpy() - start_time, nstep * dt, rtol=1e-9, atol=1e-12)
+        complete &= ~d.integration_failed.numpy()
+        for field in ("qpos", "qvel", "m_act", "m_state", "a_act"):
+            value = getattr(d, field)
+            if value.size:
+                complete &= np.isfinite(value.numpy()).all(axis=1)
+        nsuccess = int(complete.sum())
 
     return jit_duration, run_duration, trace, nacon, nsuccess
 

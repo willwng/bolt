@@ -271,17 +271,14 @@ __device__ inline float damped_norm_fiber_velocity(float f_iso, float a, float f
         err = fiber_force * cos_phi - fse * f_iso;
         float df = f_iso * (a * fal * fvDer + beta);
         float derr = df * cos_phi;
-        if (fabsf(err) > tol && fabsf(derr) > BOLT_SIG_REAL) {
-            v = v + (-err / derr);
-        } else if (fabsf(derr) < BOLT_SIG_REAL) {
-            // Perturb the solution if we lost rank: shouldn't happen
-            uint32_t state = rng_state[0];  // a copy, as Warp's generated code passes it (randf advances it)
-            float perturbation = 2.0f * wp::randf(state) - 1.0f;
-            atomicAdd(rng_state, 1u);
-            v = v + perturbation * 0.05f;
-        }
+        if (fabsf(err) <= tol) break;
+        if (fabsf(derr) > BOLT_SIG_REAL)
+            v -= err / derr;
+        else
+            v -= copysignf(0.05f, err);
         i += 1;
     }
+    if (i == max_iter) fv = dgf::force_velocity(v);
     fv_out = fv;
     return v;
 }

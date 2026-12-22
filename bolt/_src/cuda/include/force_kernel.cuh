@@ -315,16 +315,24 @@ __device__ inline void forces_world(const FrcArgs& a, int w, int lane, FrcShared
                 contact_params(a, g1, g2, friction, stiffness, dissipation, transition_velocity);
             }
         }
-        // By group: its pairs' first contacts, then their second ones
-        for (int first = 0; first < nround;) {
-            const int group = __shfl_sync(0xffffffffu, p, first) / 32;
-            const bool in_group = lane < nround && p / 32 == group;
-            first += __popc(__ballot_sync(0xffffffffu, in_group));
+        // Empty groups require no broadcasts. If no second point penetrates,
+        // all first points can run together in their original pair order.
+        unsigned first = __ballot_sync(0xffffffffu, n > 0 && c[0].dist < 0.0f);
+        unsigned second = __ballot_sync(0xffffffffu, n > 1 && c[1].dist < 0.0f);
+        while (first | second) {
+            unsigned group = first;
+            if (second) {
+                const int index = __shfl_sync(0xffffffffu, p, __ffs(first | second) - 1) / 32;
+                group = __ballot_sync(0xffffffffu, p / 32 == index);
+            }
+#pragma unroll
             for (int k = 0; k < 2; ++k) {
+                const unsigned pending = group & (k == 0 ? first : second);
+                if (!pending) continue;
                 spatial_vector F1, F2;
                 vec3 force;
                 mat33 C;
-                const bool push = in_group && k < n && c[k].dist < 0.0f &&
+                const bool push = (pending & (1u << lane)) &&
                                   hunt_crossley(c[k], curvature, friction, stiffness, dissipation, transition_velocity,
                                                 X_GB[b1], V_GB[b1], X_GB[b2], V_GB[b2], force,
                                                 fmodel::IMPLICIT_FRICTION_DAMPING ? &C : nullptr);
@@ -355,6 +363,8 @@ __device__ inline void forces_world(const FrcArgs& a, int w, int lane, FrcShared
                     }
                 }
             }
+            first &= ~group;
+            second &= ~group;
         }
     }
     // Then the stateful contacts, a lane each, 32 at a time: their state derivatives, and their forces broadcast to

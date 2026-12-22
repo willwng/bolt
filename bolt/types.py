@@ -755,6 +755,7 @@ class Model:
     mob_type: array("nbody", int)
     mob_qposadr: array("nbody", int)
     mob_dofadr: array("nbody", int)
+    mob_qposnum: array("nbody", int)
     mob_dofnum: array("nbody", int)
     mob_X_PF: array("nbody", wp.transform)
     mob_X_MB: array("nbody", wp.transform)
@@ -898,7 +899,7 @@ class Contact:
 
 @dataclass
 class IntegratorStateScratch:
-    time: array("nworld", float)
+    time: array("nworld", wp.float64)
     qpos: array("nworld", "nq", float)
     qvel: array("nworld", "nv", float)
     m_state: array("nworld", "nmuscle", float)
@@ -910,7 +911,7 @@ class IntegratorStateScratch:
 
 @dataclass
 class IntegratorDotScratch:
-    qvel: array("nworld", "nv", float)
+    qdot: array("nworld", "nq", float)
     qacc: array("nworld", "nv", float)
     m_state_dot: array("nworld", "nmuscle", float)
     m_act_dot: array("nworld", "nmuscle", float)
@@ -1091,9 +1092,9 @@ class Data:
     rng_state: array(1, wp.uint32)
 
     world_reset: array("nworld", bool)
-    next_time: array("nworld", float)
+    next_time: array("nworld", wp.float64)
 
-    time: array("nworld", float)
+    time: array("nworld", wp.float64)
     qpos: array("nworld", "nq", float)
     qvel: array("nworld", "nv", float)
     m_state: array("nworld", "nmuscle", float)
@@ -1220,11 +1221,12 @@ class Data:
     muscle_actuation_active: array("nworld", "nmuscle", float)
 
     # Adaptive integrator fields
-    time1: array("nworld", float)
+    time1: array("nworld", wp.float64)
     step_size: array("nworld", float)
     actual_step_size: array("nworld", float)
     artificially_limited: array("nworld", bool)
     step_accepted: array("nworld", bool)
+    integration_failed: array("nworld", bool)  # last adaptive step stopped before reaching its target
     integration_done: array("nworld", bool)
     nintegrating: array(1, int)
     # error estimate for adaptive stepping
@@ -1246,4 +1248,3 @@ class Data:
     # Stored state for adaptive time-stepper
     integrator_scratch: list[IntegratorStateScratch]
     integrator_dot_scratch: list[IntegratorDotScratch]  # for higher order integrators
-    qvel_buffer: array("nworld", "nv", float)

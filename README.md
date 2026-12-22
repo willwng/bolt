@@ -73,8 +73,8 @@ python -m bolt.test --model data/models/example_model.osim --nstep 1000 --nworld
 Command line:
 - `--model`     - path of OpenSim model to load
 - `--muscle-functions` - path of muscle's fitted function-based paths
-- `--nsteps`    - number of simulation steps to run
-- `--nworlds`   - number of parallel simulations
+- `--nstep`    - number of simulation steps to run
+- `--nworld`   - number of parallel simulations
 - `--tree`      - whether to create a Graphviz of the model's kinematic tree
 - `--recompile` - forces recompilation of the warp kernels
 - `--debug`     - enables debug mode
@@ -83,3 +83,37 @@ Command line:
 **Note: The first time running the simulator will take a while to 
 compile the warp kernels (especially the function-based muscle paths code).
 Subsequent runs will use cached kernels and are much faster to launch.**
+
+## Integration and CUDA rollouts
+
+Use `bolt.step` when updating inputs or reading observations at every interval. For a sequence with
+constant controls and applied forces, `bolt.rollout` computes the initial dynamics and advances a fixed
+number of intervals. The fused adaptive Euler pipeline reuses endpoint derivatives and computes the
+observations only at the end. Both calls can run inside a Warp CUDA graph.
+
+```python
+m, d = load_result.model, load_result.data
+bolt.rollout(m, d, dt=0.001, nstep=5)
+bolt.check_integration(d)
+```
+
+Adaptive integration stops a world at its last accepted state if it cannot meet tolerance at the
+minimum step, cannot advance the clock, encounters an invalid target, or exhausts 100,000 attempts
+in an interval. Other worlds continue. Inspect the device array `d.integration_failed` before the
+next step or rollout, or call `bolt.check_integration(d)` outside graph capture to synchronize and
+raise on failure. A reset clears the flags for the selected worlds.
+
+The clocks `d.time`, `d.next_time` and `d.time1` use float64. Update any custom Warp kernels or
+saved-state buffers that read these fields. Positions, velocities and integration step sizes still
+use float32. RK stages evaluate coordinate derivatives at each trial pose. When implicit damping
+is enabled, the damped inertia uses the attempted interval, which changes the dynamics and can
+affect the measured convergence order.
+
+Use `bolt.update_colliders(load_result)` after editing colliders. It refreshes the current dynamics
+and sizes contact buffers for all eligible pairs and their maximum contact counts. Dense scenes
+can require more memory. Reacquire views of replaced arrays and recapture CUDA graphs after
+model, collider or integrator option changes. Warm up the updated pipeline before capture.
+
+For throughput measurements, add `--warmup 2 --batch-size 10` to `python -m bolt.test --benchmark` with your
+model arguments. This advances two untimed intervals and groups graph launches between synchronizations. The default batch size of
+one enables per-step timings and contact counts.

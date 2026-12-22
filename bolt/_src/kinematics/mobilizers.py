@@ -1,3 +1,5 @@
+import functools
+
 import warp as wp
 
 from bolt.consts import BOLT_MINVAL
@@ -697,9 +699,9 @@ def multiply_N_inv_kernel(
     return
 
 
-@event_scope
-def multiply_W(m: Model, d: Data):
-    @wp.kernel
+@functools.cache
+def _weight_kernel(nv: int):
+    @wp.kernel(module="unique")
     def multiply_W_kernel(
             # Model in:
             qvel_weights: wp.array(dtype=float),
@@ -709,7 +711,6 @@ def multiply_W(m: Model, d: Data):
             ninv_dq_tmp_out: wp.array2d(dtype=float),
     ):
         worldid = wp.tid()
-        nv = wp.static(m.nv)
 
         qvel_diff_tile = wp.tile_load(qvel_diff_in[worldid], nv)
         qvel_scales_tile = wp.tile_load(qvel_weights, nv)
@@ -718,8 +719,13 @@ def multiply_W(m: Model, d: Data):
         wp.tile_store(ninv_dq_tmp_out[worldid], qvel_scaled_diff_tile)
         return
 
+    return multiply_W_kernel
+
+
+@event_scope
+def multiply_W(m: Model, d: Data):
     wp.launch_tiled(
-        multiply_W_kernel,
+        _weight_kernel(m.nv),
         dim=d.nworld,
         inputs=[m.opt.qvel_weights, d.ninv_dq_tmp, ],
         outputs=[d.ninv_dq_tmp, ],

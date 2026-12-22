@@ -14,6 +14,7 @@
 # limitations under the License.
 # ==============================================================================
 
+import functools
 from typing import Tuple
 
 import warp as wp
@@ -880,14 +881,10 @@ def _check_primitive_collisions():
 assert _check_primitive_collisions(), "_PRIMITIVE_COLLISIONS is in invalid order"
 
 
-def _create_narrowphase_kernel(primitive_collisions_types,
-                               primitive_collisions_func):
-    # AD: no unique here:
-    # * we expect this generator to be called only once per model, so no repeated compilation
-    # * module="unique" is generating problems because it uses the function name as the key
-    #   that in turn will cause multiple kernels to be generated with the same name
-    #   this is mostly problematic in cases like the UTs where we don't clear the kernel cache
-    #   between different tests.
+@functools.cache
+def _create_narrowphase_kernel(primitive_collisions_types: tuple):
+    """Specialize once per ordered set of active shape pairs. Geometry values remain launch inputs."""
+    primitive_collisions_func = tuple(_PRIMITIVE_COLLISIONS[pair] for pair in primitive_collisions_types)
 
     @wp.kernel(module="unique", enable_backward=False)
     def _primitive_narrowphase(
@@ -983,17 +980,11 @@ def _create_narrowphase_kernel(primitive_collisions_types,
 
 
 def _primitive_narrowphase_builder(m: Model):
-    _primitive_collisions_types = []
-    _primitive_collisions_func = []
-
-    for types, func in _PRIMITIVE_COLLISIONS.items():
-        idx = upper_trid_index(len(GeomType), types[0].value, types[1].value)
-        if m.geom_pair_type_count[
-            idx] and types not in _primitive_collisions_types:
-            _primitive_collisions_types.append(types)
-            _primitive_collisions_func.append(func)
-
-    return _create_narrowphase_kernel(_primitive_collisions_types, _primitive_collisions_func)
+    pairs = tuple(
+        pair for pair in _PRIMITIVE_COLLISIONS
+        if m.geom_pair_type_count[upper_trid_index(len(GeomType), pair[0].value, pair[1].value)]
+    )
+    return _create_narrowphase_kernel(pairs)
 
 
 @event_scope

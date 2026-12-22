@@ -1019,10 +1019,11 @@ def test_fwd_implicit(implicit, scale):
 
 def _last_step_sizes(m, d) -> np.ndarray:
     """ Each world's last attempt's step size h, from the attempts' scratch (bolt::AttemptScratch: y0, y1, t1, h) """
-    # bolt::State's floats: time, qpos, qvel, m_state, m_act, a_act, stl_contact_state (each array at least 1 long)
-    state = 1 + m.nq + m.nv + 2 * m.nmuscle + max(m.nactuator, 1) + 3 * max(m.nstlcontact, 1)
+    # Count 32-bit words. State starts with a double clock and is padded to eight bytes.
+    # Then come qpos, qvel, m_state, m_act, a_act, stl_contact_state (each array at least 1 long)
+    state = 2 + m.nq + m.nv + 2 * m.nmuscle + max(m.nactuator, 1) + 3 * max(m.nstlcontact, 1)
     scratch = pipeline.get(m, d)._attempt_scratch.numpy().view(np.float32).reshape(d.nworld, -1)
-    return scratch[:, 2 * state + 1].copy()
+    return scratch[:, 2 * (state + state % 2) + 2].copy()
 
 
 @pytest.mark.parametrize("implicit", IMPLICIT)
@@ -1068,3 +1069,101 @@ def test_step_implicit_in_graph():
         wp.capture_launch(capture.graph)
     np.testing.assert_array_equal(d.time.numpy(), eager["time"])
     np.testing.assert_array_equal(d.qpos.numpy(), eager["qpos"])
+
+
+def test_captured_rollout_matches_steps():
+    m, d = _step_model()
+    s0 = {f: getattr(d, f).numpy().copy() for f in STEP_STATE}
+    eager = _steps(m, d, fused=True, n=3)
+    bolt.check_integration(d)
+    for field in ("m_act", "m_state", "grf"):
+        eager[field] = getattr(d, field).numpy().copy()
+    _restore(d, s0)
+    bolt.rollout(m, d, 0.01, 3)
+    with wp.ScopedCapture() as capture:
+        bolt.rollout(m, d, 0.01, 3)
+    _restore(d, s0)
+    # Rebuilding an unchanged model evicts the original pipeline from the cache.
+    # The captured graph still owns the kernels and scratch it needs.
+    pipeline.rebuild(m, d)
+    wp.capture_launch(capture.graph)
+    bolt.check_integration(d)
+    for field in ("time", "qpos", "qvel", "m_act", "m_state", "grf"):
+        np.testing.assert_allclose(getattr(d, field).numpy(), eager[field], rtol=1e-5, atol=1e-6, err_msg=field)
+
+
+def test_fused_rollout_isolates_failed_world():
+    m, d = _step_model()
+    m.opt.fused = True
+    v = d.qvel.numpy().copy()
+    v[0, 0] = np.nan
+    d.qvel.assign(v)
+    q = d.qpos.numpy().copy()
+    bolt.rollout(m, d, 0.0001, 2)
+    assert d.integration_failed.numpy()[0]
+    np.testing.assert_array_equal(d.qpos.numpy()[0], q[0])
+    assert d.time.numpy()[0] == 0
+    np.testing.assert_allclose(d.time.numpy()[1:], 0.0002)
+
+
+def test_activation_change_invalidates_generated_pipeline():
+    lr = _load(n_worlds=2)
+    m, d = lr.model, lr.data
+    original = pipeline.get(m, d)
+    assert not original.muscle.activation_dgf
+    bolt.set_activation_type(m, bolt.ActivationType.DGF)
+    assert pipeline.get(m, d).muscle.activation_dgf
+
+
+def test_muscle_schedule_switch_in_graph():
+    """Replay the same graph with a full batch, partial blocks, a single survivor and no survivors."""
+    limit = pipeline.muscle_spec.SPLIT_WORLDS_PER_SM * wp.get_device().sm_count
+    lr = _load(n_worlds=limit + 3)
+    m, d = lr.model, lr.data
+    p = pipeline.get(m, d)
+    assert p.muscle.split_limit == limit
+    d.m_excitations.assign(np.random.default_rng(7).uniform(0, 1, d.m_excitations.shape).astype(np.float32))
+    d.nintegrating.fill_(d.nworld)
+    p.fwd(m, d, observe=False)
+    fields = ["muscle_length", "muscle_velocity", "m_act_dot", "m_state_dot", "muscle_actuation", "qfrc_muscle"]
+    ref = {f: _flat(getattr(d, f)) for f in fields}
+    with wp.ScopedCapture() as capture:
+        p.muscles(m, d, observations=False)
+    order = np.random.default_rng(4).permutation(d.nworld)
+    for count in (limit + 1, limit, 1, 0, d.nworld):
+        active = order < count
+        d.integration_done.assign(~active)
+        d.nintegrating.fill_(count)
+        for field in fields:
+            getattr(d, field).fill_(-99.0)
+        wp.capture_launch(capture.graph)
+        if count:
+            _check(d, ref, fields, rows=active)
+        for field in fields:
+            assert (_flat(getattr(d, field))[~active] == -99.0).all(), field
+
+
+def test_hunt_crossley_two_point_contact_order():
+    """Lower the model into the ground to exercise both endpoints of capsule contacts."""
+    lr = _load()
+    m, d = lr.model, lr.data
+    _set_state(lr, seed=5)
+    q = d.qpos.numpy().copy()
+    q[:, lr.qpos_id_lookup["pelvis_ty"]] = np.linspace(-0.2, 1.05, d.nworld)
+    d.qpos.assign(q)
+    m.opt.fused = False
+    _warp_fwd(m, d)
+    n = int(d.nacon.numpy()[0])
+    pairs = np.column_stack((d.contact.worldid.numpy()[:n], d.contact.geom.numpy()[:n]))
+    penetrating = pairs[d.contact.dist.numpy()[:n] < 0]
+    _, counts = np.unique(penetrating, axis=0, return_counts=True)
+    assert (counts == 2).any()
+    fields = ["body_F_contact", "body_F"]
+    ref = {f: _flat(getattr(d, f)) for f in fields}
+    m.opt.fused = True
+    p = pipeline.get(m, d)
+    p.forces(m, d)
+    _check(d, ref, fields)
+    first = d.body_F_contact.numpy().copy()
+    p.forces(m, d)
+    np.testing.assert_array_equal(d.body_F_contact.numpy(), first)

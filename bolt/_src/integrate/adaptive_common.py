@@ -18,6 +18,14 @@ from ..warp_util import launch
 wp.set_module_options({"enable_backward": False})
 
 
+@wp.func
+def _error_magnitude(value: float) -> float:
+    # A max reduction can otherwise silently discard an isolated NaN.
+    if not wp.isfinite(value):
+        return wp.inf
+    return wp.abs(value)
+
+
 @wp.kernel
 def _reset_step_size_control(
         # Data in:
@@ -27,10 +35,14 @@ def _reset_step_size_control(
         # Data out:
         step_size_out: wp.array(dtype=float),
         prev_error_out: wp.array(dtype=float),
+        accepted: wp.array(dtype=bool),
+        failed: wp.array(dtype=bool),
 ):
     worldid = wp.tid()
     if not world_reset_in[worldid]:
         return
+    failed[worldid] = False
+    accepted[worldid] = False
     step_size_out[worldid] = initial_step_size
     prev_error_out[worldid] = 0.0  # no error history: the PI controller starts like the integral-only one
 
@@ -42,19 +54,19 @@ def reset_step_size_control(m: Model, d: Data):
         _reset_step_size_control,
         dim=d.nworld,
         inputs=[d.world_reset, INITIAL_STEP_SIZE],
-        outputs=[d.step_size, d.prev_error],
+        outputs=[d.step_size, d.prev_error, d.step_accepted, d.integration_failed],
     )
 
 
 @wp.kernel
 def _determine_current_target_time(
         # Data in:
-        time_in: wp.array(dtype=float),
-        next_time_in: wp.array(dtype=float),
+        time_in: wp.array(dtype=wp.float64),
+        next_time_in: wp.array(dtype=wp.float64),
         step_size_in: wp.array(dtype=float),
         integration_done: wp.array(dtype=bool),
         # Data out:
-        time1_out: wp.array(dtype=float),
+        time1_out: wp.array(dtype=wp.float64),
         actual_step_size_out: wp.array(dtype=float),
         artificially_limited_out: wp.array(dtype=bool),
         steps_attempted_out: wp.array(dtype=int),
@@ -66,23 +78,23 @@ def _determine_current_target_time(
 
     t0 = time_in[worldid]
     t_max = next_time_in[worldid]
-    current_step_size = step_size_in[worldid]
+    current_step_size = wp.float64(step_size_in[worldid])
     artificially_limited_out[worldid] = False
     steps_attempted_out[worldid] += 1
 
     # If we lose more than a small fraction of the step size we wanted
     # to take (due to a need to stop at next_time/t_max), make a note so the
     # step size adjuster won't try to grow
-    if t_max < t0 + 0.95 * current_step_size:
+    if t_max < t0 + wp.float64(0.95) * current_step_size:
         artificially_limited_out[worldid] = True
         time1_out[worldid] = t_max  # t_max is much smaller than step size
-    elif t_max > t0 + 1.001 * current_step_size:
+    elif t_max > t0 + wp.float64(1.001) * current_step_size:
         time1_out[worldid] = t0 + current_step_size  # t_max too big
     else:
         time1_out[worldid] = t_max  # roughly fits in a step, try for it
 
     # h = t1 - t0
-    actual_step_size_out[worldid] = time1_out[worldid] - t0
+    actual_step_size_out[worldid] = float(time1_out[worldid] - t0)
     return
 
 
@@ -187,20 +199,20 @@ def adjust_err_scales(m: Model, d: Data):
 def _check_done_integrating(
         # Data in:
         step_accepted_in: wp.array(dtype=bool),
-        time1_in: wp.array(dtype=float),
-        next_time_in: wp.array(dtype=float),
+        failed: wp.array(dtype=bool),
+        time1_in: wp.array(dtype=wp.float64),
+        next_time_in: wp.array(dtype=wp.float64),
         # Data out:
-        time_out: wp.array(dtype=float),
+        time_out: wp.array(dtype=wp.float64),
         integration_done: wp.array(dtype=bool),
         nintegrating_out: wp.array(dtype=int),
 ):
     worldid = wp.tid()
-    if not step_accepted_in[worldid] or integration_done[worldid]:
+    if integration_done[worldid]:
         return
-
-    # Reached target time. Need to compare time1 (in case of floating point imprecision)
-    if time1_in[worldid] >= next_time_in[worldid]:
-        time_out[worldid] = next_time_in[worldid]  # this shouldn't be needed, but good for precision
+    if step_accepted_in[worldid]:
+        time_out[worldid] = time1_in[worldid]
+    if failed[worldid] or (step_accepted_in[worldid] and time1_in[worldid] >= next_time_in[worldid]):
         integration_done[worldid] = True
         wp.atomic_add(nintegrating_out, 0, -1)
 
@@ -210,7 +222,7 @@ def check_done_integrating(m: Model, d: Data):
     launch(
         _check_done_integrating,
         dim=d.nworld,
-        inputs=[d.step_accepted, d.time1, d.next_time],
+        inputs=[d.step_accepted, d.integration_failed, d.time1, d.next_time],
         outputs=[d.time, d.integration_done, d.nintegrating],
     )
 
@@ -282,7 +294,7 @@ def _error_kernels(nq: int, nv: int, nm: int, na: int, nz: int, use_inf_norm: bo
         worldid = wp.tid()
         qpos_diff_tile = wp.tile_load(qpos_diff_in[worldid], nq)
         if wp.static(use_inf_norm):
-            qpos_scaled_diff_abs = wp.tile_map(wp.abs, qpos_diff_tile)
+            qpos_scaled_diff_abs = wp.tile_map(_error_magnitude, qpos_diff_tile)
             q_err = wp.tile_max(qpos_scaled_diff_abs)[0]
         else:
             qpos_scaled_diff_sq = wp.tile_map(math.sqr, qpos_diff_tile)
@@ -305,7 +317,7 @@ def _error_kernels(nq: int, nv: int, nm: int, na: int, nz: int, use_inf_norm: bo
         qvel_scaled_diff_tile = wp.tile_map(wp.mul, qvel_diff_tile, qvel_scales_tile)
         # inf-norm or L2 norm error
         if wp.static(use_inf_norm):
-            qvel_scaled_diff_abs = wp.tile_map(wp.abs, qvel_scaled_diff_tile)
+            qvel_scaled_diff_abs = wp.tile_map(_error_magnitude, qvel_scaled_diff_tile)
             qv_err = wp.tile_max(qvel_scaled_diff_abs)[0]
         else:
             qvel_scaled_diff_sq = wp.tile_map(math.sqr, qvel_scaled_diff_tile)
@@ -329,7 +341,7 @@ def _error_kernels(nq: int, nv: int, nm: int, na: int, nz: int, use_inf_norm: bo
             z_scaled_diff_tile = wp.tile_map(wp.mul, z_diff_tile, z_scales_tile)
             # Error
             if wp.static(use_inf_norm):
-                z_diff_abs = wp.tile_map(wp.abs, z_scaled_diff_tile)
+                z_diff_abs = wp.tile_map(_error_magnitude, z_scaled_diff_tile)
                 z_err = wp.tile_max(z_diff_abs)[0]
             else:
                 z_diff_sq = wp.tile_map(math.sqr, z_scaled_diff_tile)
@@ -418,6 +430,11 @@ def _adjust_step_size(
         step_size_in: wp.array(dtype=float),
         error_in: wp.array(dtype=float),
         artificially_limited_in: wp.array(dtype=bool),
+        actual_h: wp.array(dtype=float),
+        target: wp.array(dtype=wp.float64),
+        endpoint: wp.array(dtype=wp.float64),
+        initial: wp.array(dtype=wp.float64),
+        attempts: wp.array(dtype=int),
         # In:
         safety: float,
         min_shrink: float,
@@ -434,11 +451,11 @@ def _adjust_step_size(
         # Data out:
         step_size_out: wp.array(dtype=float),
         step_accepted_out: wp.array(dtype=bool),
+        failed: wp.array(dtype=bool),
         prev_error_out: wp.array(dtype=float),
 ):
     worldid = wp.tid()
     if integration_done_in[worldid]:
-        step_accepted_out[worldid] = True
         return
 
     # Start with the actual step size taken
@@ -483,8 +500,13 @@ def _adjust_step_size(
     new_step_size = wp.max(new_step_size, min_shrink * curr_step_size)
     new_step_size = wp.clamp(new_step_size, min_step_size, max_step_size)
     step_size_out[worldid] = new_step_size
-    # This is an odd definition of success
-    accepted = new_step_size >= curr_step_size
+    # Never treat a clamped proposal as evidence that the error is acceptable.
+    h = actual_h[worldid]
+    valid = wp.isfinite(h) and wp.isfinite(target[worldid]) and (h > 0.0 or (h == 0.0 and target[worldid] == initial[worldid]))
+    accepted = valid and wp.isfinite(error) and error <= accuracy
+    exhausted = attempts[worldid] >= 100000 and (not accepted or endpoint[worldid] < target[worldid])
+    failed[worldid] = not valid or exhausted or (not accepted and new_step_size >= curr_step_size)
+    accepted = accepted and not failed[worldid]
     step_accepted_out[worldid] = accepted
     # Store error
     if accepted:
@@ -502,6 +524,7 @@ def adjust_step_size(m: Model, d: Data, err_order: float):
             d.step_size,
             d.error,
             d.artificially_limited,
+            d.actual_step_size, d.next_time, d.time1, d.integrator_scratch[0].time, d.steps_attempted,
             m.opt.safety,
             m.opt.min_shrink,
             m.opt.max_grow,
@@ -515,7 +538,7 @@ def adjust_step_size(m: Model, d: Data, err_order: float):
             m.opt.pi_alpha,
             m.opt.pi_beta,
         ],
-        outputs=[d.step_size, d.step_accepted, d.prev_error],
+        outputs=[d.step_size, d.step_accepted, d.integration_failed, d.prev_error],
     )
 
 
@@ -542,13 +565,8 @@ def save_state(m: Model, d: Data, idx: int):
 def save_state_dot(m: Model, d: Data, idx: int):
     """ Copies the state derivative into integrator_dot_scratch[idx] """
     dest = d.integrator_dot_scratch[idx]
-    wp.copy(dest.qvel, d.qvel)
-    wp.copy(dest.qacc, d.qacc)
-    if m.nmuscle:
-        wp.copy(dest.m_state_dot, d.m_state_dot)
-        wp.copy(dest.m_act_dot, d.m_act_dot)
-    if m.nactuator:
-        wp.copy(dest.a_act_dot, d.a_act_dot)
+    for name in derivative_fields(m):
+        wp.copy(getattr(dest, name), getattr(d, name))
 
 
 @functools.cache
@@ -560,7 +578,7 @@ def _restore_state_kernel(nq: int, nv: int, nm: int, na: int, nstl: int):
             # Data in
             done_integrating_in: wp.array(dtype=bool),
             step_accepted_in: wp.array(dtype=bool),
-            time_in: wp.array(dtype=float),
+            time_in: wp.array(dtype=wp.float64),
             qpos_in: wp.array2d(dtype=float),
             qvel_in: wp.array2d(dtype=float),
             m_state_in: wp.array2d(dtype=float),
@@ -568,7 +586,7 @@ def _restore_state_kernel(nq: int, nv: int, nm: int, na: int, nstl: int):
             a_act_in: wp.array2d(dtype=float),
             stl_contact_state_in: wp.array2d(dtype=wp.vec3),
             # Data out:
-            time_out: wp.array(dtype=float),
+            time_out: wp.array(dtype=wp.float64),
             qpos_out: wp.array2d(dtype=float),
             qvel_out: wp.array2d(dtype=float),
             m_state_out: wp.array2d(dtype=float),
@@ -642,137 +660,58 @@ def restore_state(m: Model, d: Data, idx: int, only_on_reject: bool):
             wp.copy(d.wrap_geodesic, src.wrap_geodesic)
 
 
-@functools.cache
-def _restore_state_dot_kernel(nv: int, nm: int, na: int):
-    """ Restores the state derivative for worlds whose step was rejected """
+def derivative_fields(m: Model):
+    fields = ["qdot", "qacc"]
+    if m.nmuscle:
+        fields.extend(("m_act_dot", "m_state_dot"))
+    if m.nactuator:
+        fields.append("a_act_dot")
+    return fields
 
-    @wp.kernel(module="unique")
-    def restore_state_dot_conditional(
-            # Data in
-            done_integrating_in: wp.array(dtype=bool),
-            step_accepted_in: wp.array(dtype=bool),
-            qvel_in: wp.array2d(dtype=float),
-            qacc_in: wp.array2d(dtype=float),
-            m_state_dot_in: wp.array2d(dtype=float),
-            m_act_dot_in: wp.array2d(dtype=float),
-            a_act_dot_in: wp.array2d(dtype=float),
-            # Data out:
-            qvel_out: wp.array2d(dtype=float),
-            qacc_out: wp.array2d(dtype=float),
-            m_state_dot_out: wp.array2d(dtype=float),
-            m_act_dot_out: wp.array2d(dtype=float),
-            a_act_dot_out: wp.array2d(dtype=float),
-    ):
-        worldid = wp.tid()
-        if step_accepted_in[worldid] or done_integrating_in[worldid]:
-            return
-        wp.tile_store(qvel_out[worldid], wp.tile_load(qvel_in[worldid], shape=(nv,)))
-        wp.tile_store(qacc_out[worldid], wp.tile_load(qacc_in[worldid], shape=(nv,)))
-        if wp.static(nm):
-            wp.tile_store(m_state_dot_out[worldid], wp.tile_load(m_state_dot_in[worldid], shape=(nm,)))
-            wp.tile_store(m_act_dot_out[worldid], wp.tile_load(m_act_dot_in[worldid], shape=(nm,)))
-        if wp.static(na):
-            wp.tile_store(a_act_dot_out[worldid], wp.tile_load(a_act_dot_in[worldid], shape=(na,)))
+
+@wp.kernel
+def _add_scaled(done: wp.array(dtype=bool), src: wp.array2d(dtype=float), factor: float, dest: wp.array2d(dtype=float)):
+    w, i = wp.tid()
+    if done[w]:
         return
-
-    return restore_state_dot_conditional
-
-
-@event_scope
-def restore_state_dot(m: Model, d: Data, idx: int, only_on_reject: bool):
-    """ Restores the state derivative from integrator_dot_scratch[idx] (all worlds, or only rejected steps) """
-    src = d.integrator_dot_scratch[idx]
-    if only_on_reject:
-        wp.launch_tiled(
-            _restore_state_dot_kernel(m.nv, m.nmuscle, m.nactuator),
-            dim=d.nworld,
-            inputs=[d.integration_done, d.step_accepted,
-                    src.qvel, src.qacc, src.m_state_dot, src.m_act_dot, src.a_act_dot],
-            outputs=[d.qvel, d.qacc, d.m_state_dot, d.m_act_dot, d.a_act_dot],
-            block_dim=m.block_dim.restore_state,
-        )
-    else:
-        wp.copy(d.qvel, src.qvel)
-        wp.copy(d.qacc, src.qacc)
-        if m.nmuscle:
-            wp.copy(d.m_state_dot, src.m_state_dot)
-            wp.copy(d.m_act_dot, src.m_act_dot)
-        if m.nactuator:
-            wp.copy(d.a_act_dot, src.a_act_dot)
+    dest[w, i] += factor * src[w, i]
 
 
-@functools.cache
-def _add_to_state_dot_kernel(nv: int, nm: int, na: int):
-    """ Adds a scaled state derivative to the current one (qvel goes into qvel_buffer) """
-
-    @wp.kernel(module="unique")
-    def add_to_state_dot_kernel(
-            # Data in
-            done_integrating_in: wp.array(dtype=bool),
-            qvel_in: wp.array2d(dtype=float),
-            qacc_in: wp.array2d(dtype=float),
-            m_state_dot_in: wp.array2d(dtype=float),
-            m_act_dot_in: wp.array2d(dtype=float),
-            a_act_dot_in: wp.array2d(dtype=float),
-            # In:
-            scale: float,
-            # Data out:
-            qvel_out: wp.array2d(dtype=float),
-            qacc_out: wp.array2d(dtype=float),
-            m_state_dot_out: wp.array2d(dtype=float),
-            m_act_dot_out: wp.array2d(dtype=float),
-            a_act_dot_out: wp.array2d(dtype=float),
-    ):
-        worldid = wp.tid()
-        if done_integrating_in[worldid]:
-            return
-
-        qv_og = wp.tile_load(qvel_out[worldid], shape=(nv,))
-        qv_add = scale * wp.tile_load(qvel_in[worldid], shape=(nv,))
-        wp.tile_store(qvel_out[worldid], wp.tile_map(wp.add, qv_og, qv_add))
-
-        qacc_og = wp.tile_load(qacc_out[worldid], shape=(nv,))
-        qacc_add_scaled = scale * wp.tile_load(qacc_in[worldid], shape=(nv,))
-        wp.tile_store(qacc_out[worldid], wp.tile_map(wp.add, qacc_og, qacc_add_scaled))
-
-        if wp.static(nm):
-            ms_dot_og = wp.tile_load(m_state_dot_out[worldid], shape=(nm,))
-            ms_dot_add_scaled = scale * wp.tile_load(m_state_dot_in[worldid], shape=(nm,))
-            wp.tile_store(m_state_dot_out[worldid], wp.tile_map(wp.add, ms_dot_og, ms_dot_add_scaled))
-
-            ma_dot_og = wp.tile_load(m_act_dot_out[worldid], shape=(nm,))
-            ma_dot_add_scaled = scale * wp.tile_load(m_act_dot_in[worldid], shape=(nm,))
-            wp.tile_store(m_act_dot_out[worldid], wp.tile_map(wp.add, ma_dot_og, ma_dot_add_scaled))
-
-        if wp.static(na):
-            aa_dot_og = wp.tile_load(a_act_dot_out[worldid], shape=(na,))
-            aa_dot_add_scaled = scale * wp.tile_load(a_act_dot_in[worldid], shape=(na,))
-            wp.tile_store(a_act_dot_out[worldid], wp.tile_map(wp.add, aa_dot_og, aa_dot_add_scaled))
-        return
-
-    return add_to_state_dot_kernel
+def add_derivatives(m, d, src, dest, factor):
+    """Accumulate stage derivatives, including N(q_stage) u_stage in coordinate space."""
+    for name in derivative_fields(m):
+        x = getattr(src, name)
+        launch(_add_scaled, dim=x.shape, inputs=[d.integration_done, x, factor], outputs=[getattr(dest, name)])
 
 
-@event_scope
 def add_to_state_dot(m: Model, d: Data, scale: float, idx: int):
-    """ Adds scale * integrator_dot_scratch[idx] to the current state derivative (qvel into d.qvel_buffer) """
-    src = d.integrator_dot_scratch[idx]
-    wp.launch_tiled(
-        _add_to_state_dot_kernel(m.nv, m.nmuscle, m.nactuator),
-        dim=d.nworld,
-        inputs=[d.integration_done, src.qvel, src.qacc, src.m_state_dot, src.m_act_dot, src.a_act_dot, scale],
-        outputs=[d.qvel_buffer, d.qacc, d.m_state_dot, d.m_act_dot, d.a_act_dot],
-        block_dim=m.block_dim.restore_state,
-    )
+    add_derivatives(m, d, d.integrator_dot_scratch[idx], d, scale)
 
 
-def integrate_adaptive(m: Model, d: Data, attempt_step):
-    """ Steps from d.time to d.next_time """
-    d.integration_done.zero_()
+@wp.kernel
+def _resume_worlds(failed: wp.array(dtype=bool), done: wp.array(dtype=bool), count: wp.array(dtype=int)):
+    w = wp.tid()
+    done[w] = failed[w]
+    if failed[w]:
+        wp.atomic_add(count, 0, -1)
+
+
+def begin_step(d: Data, continuing: bool):
+    """Failed worlds stay at their last valid state for the rest of a rollout."""
     d.steps_attempted.zero_()
-
-    # take adaptive steps until target time is reached
     d.nintegrating.fill_(d.nworld)
+    if continuing:
+        launch(_resume_worlds, dim=d.nworld, inputs=[d.integration_failed],
+               outputs=[d.integration_done, d.nintegrating])
+    else:
+        d.integration_done.zero_()
+        d.integration_failed.zero_()
+
+
+@event_scope
+def integrate_adaptive(m: Model, d: Data, attempt_step, continuing: bool = False):
+    """ Steps from d.time to d.next_time """
+    begin_step(d, continuing)
     wp.capture_while(
         d.nintegrating,
         while_body=attempt_step,
