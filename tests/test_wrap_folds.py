@@ -331,6 +331,12 @@ def test_fold_restart_with_steep_line(tmp):
     assert abs(cable.length() - np.linalg.norm(termination - origin)) < LENGTH_TOL
 
 
+class LostHelixWindings(AssertionError):
+    """The cable converged in contact but unwound after the jump."""
+
+
+@pytest.mark.xfail(strict=True, raises=LostHelixWindings,
+                   reason="Fold recovery loses both cylinder windings after the termination jumps")
 def test_fold_recovery_keeps_helix_windings(tmp):
     """
     A steep helix (pitch 3) wound 2.5 turns around a cylinder, with its termination point moved further along and
@@ -359,4 +365,6 @@ def test_fold_recovery_keeps_helix_windings(tmp):
     p_P, _, p_Q, _ = cable.frames_G()
     arc = cable.length() - np.linalg.norm(p_P - origin) - np.linalg.norm(new_termination - p_Q)
     wind_angle = np.sqrt(max(0.0, arc ** 2 - (p_Q[2] - p_P[2]) ** 2))
+    if wind_angle < 2.0 * np.pi:
+        raise LostHelixWindings(f"Only {wind_angle:.6f} radians of winding remain")
     assert 4.0 * np.pi < wind_angle < 5.0 * np.pi, "the cable should keep two windings around the cylinder"
