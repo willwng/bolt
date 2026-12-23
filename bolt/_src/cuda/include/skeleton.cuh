@@ -111,6 +111,7 @@ struct DynArgs {
     const float* qvel;
     const vec3* cst_fn_output;
     const float* coupler_scale;
+    float* coupler_rhs;  // primal multipliers for an observed solve
 };
 
 // Loops over the tree levels from begin, root to tips (for_levels) or tips to begin (for_levels_down), calling f(l)
@@ -725,10 +726,116 @@ __device__ inline void store_eps(float* s, int ndof, const spatial_vector& e) {
         if (i < ndof) s[i] = e[i];
 }
 
+// Solve M x = rhs with the current H, G and packed DI, no bias forces, and a stationary ground (B[0] = 0).
+// x holds eps until the outward sweep. B is the body response, in shared memory for couplers or global for gradients.
+template <typename RHS>
+__device__ inline void solve_mass(const DynArgs& a, int w, int j, DynShared& s, float* x, spatial_vector* B,
+                                  RHS&& rhs) {
+    for_levels_down(1, [&](int l) {
+        for_level_bodies(l, j, [&](const DynBody& y) {
+            const int dadr = y.dadr;
+            float f[6];
+#pragma unroll
+            for (int r = 0; r < 6; ++r) f[r] = r < y.ndof ? rhs(dadr + r) : 0.0f;
+            spatial_vector z;
+            for (int ch = y.ch_begin; ch < y.ch_end; ++ch)
+                z = wp::add(z, s.zPlus[(l + 1) & 1][model::CHILD_I[ch]]);
+            spatial_vector eps;
+            spatial_vector zPlus = inward_dispatch(y.ndof, z, f, s.H + dadr, s.G + dadr, eps);
+            store_eps(x + dadr, y.ndof, eps);
+            if (l > 1) s.zPlus[l & 1][y.i] = multiply_phi(a.mob_phi[w * model::NB + y.b], zPlus);
+        });
+    });
+    for_levels(1, [&](int l) {
+        for_level_bodies(l, j, [&](const DynBody& y) {
+            const int dadr = y.dadr;
+            spatial_vector APlus =
+                multiply_phi_transpose(a.mob_phi[w * model::NB + y.b], B[model::PARENT[y.b]]);
+            B[y.b] = outward_dispatch(y.ndof, APlus, load_eps(x + dadr, y.ndof), spatial_vector(),
+                                      s.H + dadr, s.G + dadr, s.DI + y.diadr, x + dadr);
+        });
+    });
+}
+
+// Project the primal acceleration (C a = b) or the adjoint (C lambda = 0) using the same Schur complement.
+template <bool OBSERVE, bool ADJOINT>
+__device__ inline void correct_couplers(const DynArgs& a, int w, int j, DynShared& s, spatial_vector* body_acc,
+                                        float* multipliers) {
+    if constexpr (model::NCPL > 0) {
+        // constraints.constrain_accelerations (the P+ are done: s.cpl is free). Y_k: the solve of the generalized
+        // force G^T e_k (1 on the dependent dof, -scale f'(q_indep) on the independent one) with no bias forces and the
+        // ground still, reusing G and DI
+        constexpr int NCPL = DynShared::NCPL;
+        const vec3* fn = a.cst_fn_output + w * model::NFN + model::NFN - NCPL;  // (the couplers' functions come last)
+        for (int k = j; k < NCPL; k += DYN_LPW) s.cpl.scale_df[k] = a.coupler_scale[k] * fn[k][1];
+        if (j == 0) {
+#pragma unroll 1
+            for (int k = 0; k < NCPL; ++k) s.cpl.A[k][0] = spatial_vector();
+        }
+        __syncwarp();
+#pragma unroll 1
+        for (int k = 0; k < NCPL; ++k) {
+            const int dep = model::CPL_DEP_D[k], indep = model::CPL_INDEP_D[k];
+            solve_mass(a, w, j, s, s.cpl.Y[k], s.cpl.A[k], [&](int i) {
+                return i == dep ? 1.0f : i == indep ? -s.cpl.scale_df[k] : 0.0f;
+            });
+        }
+        // (G Y) lambda = G udot_0 - b, the bias b = scale f''(q_indep) u_indep^2, by _coupler_solve's Gaussian
+        // elimination (G M^-1 G^T is symmetric positive definite: no pivoting), on one lane
+        if (j == 0) {
+            const float* u = a.qvel + w * model::NV;
+            float GY[NCPL][NCPL], rhs[NCPL];
+#pragma unroll
+            for (int k = 0; k < NCPL; ++k) {
+                const int dep = model::CPL_DEP_D[k], indep = model::CPL_INDEP_D[k];
+                const float sdf = s.cpl.scale_df[k];
+#pragma unroll
+                for (int i = 0; i < NCPL; ++i) GY[k][i] = s.cpl.Y[i][dep] - sdf * s.cpl.Y[i][indep];
+                rhs[k] = s.qacc[dep] - sdf * s.qacc[indep];
+                if constexpr (!ADJOINT) rhs[k] -= a.coupler_scale[k] * fn[k][2] * u[indep] * u[indep];
+            }
+#pragma unroll
+            for (int p = 0; p < NCPL; ++p)
+#pragma unroll
+                for (int r = p + 1; r < NCPL; ++r) {
+                    const float factor = GY[r][p] / GY[p][p];
+#pragma unroll
+                    for (int c = p; c < NCPL; ++c) GY[r][c] = GY[r][c] - factor * GY[p][c];
+                    rhs[r] = rhs[r] - factor * rhs[p];
+                }
+#pragma unroll
+            for (int p = NCPL - 1; p >= 0; --p) {
+                float x = rhs[p];
+#pragma unroll
+                for (int c = p + 1; c < NCPL; ++c) x -= GY[p][c] * rhs[c];
+                s.cpl.lambda[p] = rhs[p] = x / GY[p][p];
+                if constexpr (OBSERVE) multipliers[w * NCPL + p] = rhs[p];
+            }
+        }
+        __syncwarp();
+        // udot = udot_0 - Y lambda, and likewise the bodies' accelerations
+        for (int i = j; i < model::NV; i += DYN_LPW) {
+            float x = s.qacc[i];
+#pragma unroll 1
+            for (int k = 0; k < NCPL; ++k) x -= s.cpl.lambda[k] * s.cpl.Y[k][i];
+            s.qacc[i] = x;
+        }
+        if (OBSERVE) {  // (the outward pass's lane wrote the body's body_A_GB)
+            for (int l = 1; l < model::NLEV; ++l)
+                for_level_bodies(l, j, [&](const DynBody& y) {
+                    spatial_vector& A = body_acc[w * model::NB + y.b];
+#pragma unroll 1
+                    for (int k = 0; k < NCPL; ++k) A = wp::sub(A, wp::mul(s.cpl.lambda[k], s.cpl.A[k][y.b]));
+                });
+        }
+        __syncwarp();
+    }
+}
+
 // The articulated-body solve of a world (j: its lane, NO_LANE for a done world's, s: its shared memory):
 // realize_articulated_body_inertia, then calc_udot's solve_udot, then, with coordinate couplers,
 // constraints.constrain_accelerations. Writes qacc; with OBSERVE also the intermediates only the user API and
-// post-processing read (mob_G, mob_DI, body_articulated_centrifugal_force, body_A_GB), which the substeps skip. With
+// post-processing read (mob_G, mob_DI, body_articulated_centrifugal_force, body_A_GB, coupler_rhs). With
 // implicit damping (model::IMPLICIT_DAMPING, IMPLICIT_FRICTION_DAMPING): for a step of
 // implicit_step_scale * actual_step_size. The ground (body 0, the only body of level 0) has no dofs and no parent: the
 // sweeps skip it
@@ -782,97 +889,7 @@ __device__ inline void dyn_world(const DynArgs& a, int w, int j, DynShared& s, f
         });
     });
 
-    if constexpr (model::NCPL > 0) {
-        // constraints.constrain_accelerations (the P+ are done: s.cpl is free). Y_k: the solve of the generalized
-        // force G^T e_k (1 on the dependent dof, -scale f'(q_indep) on the independent one) with no bias forces and the
-        // ground still, reusing G and DI
-        constexpr int NCPL = DynShared::NCPL;
-        const vec3* fn = a.cst_fn_output + w * model::NFN + model::NFN - NCPL;  // (the couplers' functions come last)
-        for (int k = j; k < NCPL; k += DYN_LPW) s.cpl.scale_df[k] = a.coupler_scale[k] * fn[k][1];
-        if (j == 0) {
-#pragma unroll 1
-            for (int k = 0; k < NCPL; ++k) s.cpl.A[k][0] = spatial_vector();
-        }
-        __syncwarp();
-#pragma unroll 1
-        for (int k = 0; k < NCPL; ++k) {
-            const int dep = model::CPL_DEP_D[k], indep = model::CPL_INDEP_D[k];
-            spatial_vector* A_k = s.cpl.A[k];
-            float* Y_k = s.cpl.Y[k];  // (eps_k until the outward pass)
-            for_levels_down(1, [&](int l) {
-                for_level_bodies(l, j, [&](const DynBody& y) {
-                    const int dadr = y.dadr;
-                    float f[6];  // the generalized force on the body's dofs
-#pragma unroll
-                    for (int r = 0; r < 6; ++r)
-                        f[r] = dadr + r == dep ? 1.0f : dadr + r == indep ? -s.cpl.scale_df[k] : 0.0f;
-                    spatial_vector z;
-                    for (int ch = y.ch_begin; ch < y.ch_end; ++ch)
-                        z = wp::add(z, s.zPlus[(l + 1) & 1][model::CHILD_I[ch]]);
-                    spatial_vector eps;
-                    spatial_vector zPlus = inward_dispatch(y.ndof, z, f, s.H + dadr, s.G + dadr, eps);
-                    store_eps(Y_k + dadr, y.ndof, eps);
-                    if (l > 1) s.zPlus[l & 1][y.i] = multiply_phi(a.mob_phi[w * model::NB + y.b], zPlus);
-                });
-            });
-            for_levels(1, [&](int l) {
-                for_level_bodies(l, j, [&](const DynBody& y) {
-                    const int dadr = y.dadr;
-                    spatial_vector APlus =
-                        multiply_phi_transpose(a.mob_phi[w * model::NB + y.b], A_k[model::PARENT[y.b]]);
-                    A_k[y.b] = outward_dispatch(y.ndof, APlus, load_eps(Y_k + dadr, y.ndof), spatial_vector(),
-                                                s.H + dadr, s.G + dadr, s.DI + y.diadr, Y_k + dadr);
-                });
-            });
-        }
-        // (G Y) lambda = G udot_0 - b, the bias b = scale f''(q_indep) u_indep^2, by _coupler_solve's Gaussian
-        // elimination (G M^-1 G^T is symmetric positive definite: no pivoting), on one lane
-        if (j == 0) {
-            const float* u = a.qvel + w * model::NV;
-            float GY[NCPL][NCPL], rhs[NCPL];
-#pragma unroll
-            for (int k = 0; k < NCPL; ++k) {
-                const int dep = model::CPL_DEP_D[k], indep = model::CPL_INDEP_D[k];
-                const float sdf = s.cpl.scale_df[k];
-#pragma unroll
-                for (int i = 0; i < NCPL; ++i) GY[k][i] = s.cpl.Y[i][dep] - sdf * s.cpl.Y[i][indep];
-                rhs[k] = s.qacc[dep] - sdf * s.qacc[indep] - a.coupler_scale[k] * fn[k][2] * u[indep] * u[indep];
-            }
-#pragma unroll
-            for (int p = 0; p < NCPL; ++p)
-#pragma unroll
-                for (int r = p + 1; r < NCPL; ++r) {
-                    const float factor = GY[r][p] / GY[p][p];
-#pragma unroll
-                    for (int c = p; c < NCPL; ++c) GY[r][c] = GY[r][c] - factor * GY[p][c];
-                    rhs[r] = rhs[r] - factor * rhs[p];
-                }
-#pragma unroll
-            for (int p = NCPL - 1; p >= 0; --p) {
-                float x = rhs[p];
-#pragma unroll
-                for (int c = p + 1; c < NCPL; ++c) x -= GY[p][c] * rhs[c];
-                s.cpl.lambda[p] = rhs[p] = x / GY[p][p];
-            }
-        }
-        __syncwarp();
-        // udot = udot_0 - Y lambda, and likewise the bodies' accelerations
-        for (int i = j; i < model::NV; i += DYN_LPW) {
-            float x = s.qacc[i];
-#pragma unroll 1
-            for (int k = 0; k < NCPL; ++k) x -= s.cpl.lambda[k] * s.cpl.Y[k][i];
-            s.qacc[i] = x;
-        }
-        if (OBSERVE) {  // (the outward pass's lane wrote the body's body_A_GB)
-            for (int l = 1; l < model::NLEV; ++l)
-                for_level_bodies(l, j, [&](const DynBody& y) {
-                    spatial_vector& A = a.body_A_GB[w * model::NB + y.b];
-#pragma unroll 1
-                    for (int k = 0; k < NCPL; ++k) A = wp::sub(A, wp::mul(s.cpl.lambda[k], s.cpl.A[k][y.b]));
-                });
-        }
-        __syncwarp();
-    }
+    correct_couplers<OBSERVE, false>(a, w, j, s, a.body_A_GB, a.coupler_rhs);
     world_copy<model::NV>(a.qacc + w * model::NV, s.qacc, j);
     if (OBSERVE) {
         world_copy<model::NV>(a.mob_G + w * model::NV, s.G, j);

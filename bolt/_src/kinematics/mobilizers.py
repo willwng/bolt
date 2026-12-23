@@ -369,10 +369,12 @@ def calc_across_joint_velocity_jacobian_dot(
         rot_ax1, rot_ax2, rot_ax3 = cst_txfm_axes[cst_id, 0], cst_txfm_axes[cst_id, 1], cst_txfm_axes[cst_id, 2]
         trans_ax1, trans_ax2, trans_ax3 = cst_txfm_axes[cst_id, 3], cst_txfm_axes[cst_id, 4], cst_txfm_axes[cst_id, 5]
 
-        # pre-fetch qv
+        # Unroll this small gather. Warp's local reverse pass needs the
+        # speed values when differentiating the rotated CustomJoint axes.
         qv = wp.spatial_vector()
-        for i in range(dofnum):
-            qv[i] = qvel[dofadr + i]
+        for i in range(6):
+            if i < dofnum:
+                qv[i] = qvel[dofadr + i]
 
         # Build dF/dq, d2F/dq * qdot
         F_rot = mat36(0.0)

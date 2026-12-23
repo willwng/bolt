@@ -37,6 +37,22 @@ Inspired by [MuJoCo Warp](https://github.com/google-deepmind/mujoco_warp) and [O
 We also include basic [OpenGL](bolt/render/renderer.py) and [Newton](bolt/render/newton_renderer.py) renderers 
 for debugging. The Newton renderer is preferred for performance.
 
+## Experimental gradients
+
+For a single acceleration evaluation, allocate `adj = bolt.allocate_adjoint(m, d)`, run `bolt.forward(m, d)`, seed `adj.qacc`, then call `bolt.backward(m, d, adj)`. This differentiates the skeleton with net forces held independent. Forward-only simulations allocate no adjoint buffers.
+
+Use `import bolt.differentiable as dbolt` for first-order gradients through fixed-step symplectic Euler or [adaptive Euler and RK-Merson](docs/aba_vjp.md#adaptive-rollouts). Use `dbolt.Simulator.adaptive_step` to replay accepted stages during backward with the step sizes held fixed. On eligible CUDA models, `fused=True` enables [device-controlled schedule recording and replay](docs/aba_vjp.md#fused-adaptive-euler) for adaptive Euler.
+
+| Interface | Control input | Tendons and contact |
+|---|---|---|
+| `dbolt.Simulator` | Muscle excitations or generalized forces, followed by optional motor commands | Preserves per-muscle tendon settings and supports implicit friction damping |
+| `dbolt.RigidTendonDynamics` | Muscle excitations | Treats all tendons as rigid on a private copy and omits contact |
+| `dbolt.RigidBodyDynamics` | Generalized forces and optional body wrenches | Use `dbolt.ContactDynamics` for contact wrenches and friction history |
+
+The muscle interfaces require fitted polynomial paths and DGF contraction. Both muscle interfaces include [joint limit forces](docs/aba_vjp.md#joint-limits). Use `dbolt.Simulator` for [motors and implicit friction damping](docs/aba_vjp.md#motors-and-implicit-friction-damping). Coordinate couplers and implicit joint damping remain unsupported in differentiable rollouts.
+
+Run `python -m examples.train_compliant_contact` (add `--adaptive` for adaptive Euler) from the repository root for a short feedback policy example with foot contact, or `python -m examples.train_rigid_tendon` for the rigid approximation. See the [rollout examples and limitations](docs/aba_vjp.md#muscle-driven-rollouts) and [acceleration gradient API](docs/aba_vjp.md#low-level-warp-interface).
+
 ## Limitations/Unsupported Features
 - Bolt does not support OpenSim's legacy muscle wrapping (GeometryPath wrap objects). These models can be converted
 to use the newer muscle wrapping surfaces, or fit with [function-based muscle paths](https://simtk.org/api_docs/opensim/api_docs/classOpenSim_1_1FunctionBasedPath.html),

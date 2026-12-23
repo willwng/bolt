@@ -46,6 +46,13 @@ BOLT_DYN bolt_dyn(const __grid_constant__ bolt::DynArgs a, int n, float implicit
 BOLT_DYN bolt_dyn_obs(const __grid_constant__ bolt::DynArgs a, int n, float implicit_step_scale) {
     bolt::dyn_kernel<true>(a, n, implicit_step_scale);
 }
+#include "aba_adjoint.cuh"
+#include "diff_integrator.cuh"
+BOLT_DYN bolt_dyn_adjoint(const __grid_constant__ bolt::DynArgs a, int n, const float* seed, float* lambda,
+                          wp::spatial_vector* B, float* eta, wp::spatial_vector* W, wp::spatial_vector* T,
+                          float implicit_step_scale) {
+    bolt::dyn_adjoint_kernel(a, n, seed, lambda, B, eta, W, T, implicit_step_scale);
+}
 extern "C" __global__ void bolt_muscle_params(const __grid_constant__ bolt::MusArgs a) {
     const int m = blockIdx.x * blockDim.x + threadIdx.x;
     if (m < mmodel::NM)
@@ -155,6 +162,7 @@ class FusedPipeline:
         self._kin = {(obs, proj): module.kernel(kin[obs, proj and couplers], stage) for obs, proj in kin}
         dyn = stage + (ARG_FLOAT,)
         self._dyn = {False: module.kernel("bolt_dyn", dyn), True: module.kernel("bolt_dyn_obs", dyn)}
+        self._dyn_adjoint = module.kernel("bolt_dyn_adjoint", stage + (ARG_PTR,) * 6 + (ARG_FLOAT,))
         # What the attempts read of the fiber states' derivatives beyond their values (bolt::FiberStep, 3 words per
         # muscle), from the muscle kernel's dynamics pass: only for the options that need it
         fibers = self.integrator_options[0]
@@ -232,7 +240,7 @@ class FusedPipeline:
         """
         realize_articulated_body_inertia then compute_accelerations (calc_udot), with implicit damping for a step of
         implicit_step_scale * d.actual_step_size. observe=False: qacc only, not the intermediates the integrator doesn't
-        read (mob_G, mob_DI, body_articulated_centrifugal_force, body_A_GB)
+        read (mob_G, mob_DI, body_articulated_centrifugal_force, body_A_GB, coupler_rhs)
         """
         acceleration.world_acceleration(m, d)
         self._accelerations(m, d, observe, implicit_step_scale)
@@ -241,6 +249,12 @@ class FusedPipeline:
         """ dynamics() without the ground's acceleration (set by an earlier dynamics()) """
         self._launch(self._dyn[observe], self.skeleton.dyn_warps, d, args.pack(args.DYN, m, d), d.nworld,
                      float(implicit_step_scale), worlds_per_warp=self.skeleton.dyn_worlds_per_warp)
+
+    def adjoint_solve(self, m, d, seed, adj, implicit_step_scale: float = 1.0):
+        """Bias-free solve and paired wrench traversal after dynamics(observe=True), with the same step scale."""
+        self._launch(self._dyn_adjoint, self.skeleton.dyn_warps, d, args.pack(args.DYN, m, d), d.nworld, seed,
+                     adj.ufrc_total, adj.body_F, adj.eta, adj.scratch.W, adj.scratch.T, float(implicit_step_scale),
+                     worlds_per_warp=self.skeleton.dyn_worlds_per_warp)
 
     # --- the pipeline ---
 

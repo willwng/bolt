@@ -69,7 +69,7 @@ DYN = [
     ("d", "body_C_contact"),
     ("m", "dof_armature"), ("m", "dof_damping"),
     ("d", "mob_G"), ("d", "mob_DI"), ("d", "body_articulated_centrifugal_force"), ("d", "qacc"), ("d", "body_A_GB"),
-    ("d", "qvel"), ("d", "cst_fn_output"), ("m", "coupler_scale"),
+    ("d", "qvel"), ("d", "cst_fn_output"), ("m", "coupler_scale"), ("d", "coupler_rhs"),
 ]
 
 # bolt::IntArgs (include/integrator.cuh)

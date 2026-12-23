@@ -38,18 +38,11 @@ def reset_integrator(m: Model, d: Data):
     adaptive_common.reset_step_size_control(m, d)
 
 
-@event_scope
-def realize_position(m: Model, d: Data, run_reset: bool = False, project: bool = False):
-    """ Position-dependent computations. project (implied by run_reset) puts the state back on the constraints """
-    # If we requested a reset, let's make sure we're within the joint limits
-    if run_reset:
-        reset_qpos.fix_qpos_limits(m, d)
-        reset_qpos.fix_quaternions(m, d)
-
+def _skeleton_position(m: Model, d: Data, project: bool):
     # evaluate the functions for custom joints
     custom_joints.evaluate_cst_functions(m, d)
     # project onto the constraints, then re-evaluate the functions of the projected coordinates
-    if (run_reset or project) and m.ncoupler:
+    if project and m.ncoupler:
         constraints.project(m, d)
         custom_joints.evaluate_cst_functions(m, d)
     custom_joints.prepare_cst_joint(m, d)
@@ -62,6 +55,43 @@ def realize_position(m: Model, d: Data, run_reset: bool = False, project: bool =
     position.joint_velocity_jacobian(m, d)
     # COM and inertia matrices
     position.joint_independent_kinematics(m, d)
+
+
+def _skeleton_velocity(m: Model, d: Data):
+    # compute qdot = N(q) * u
+    velocity.calc_q_dot(m, d)
+    # body velocities
+    velocity.compute_body_velocities(m, d)
+    # derivative of the velocity Jacobian
+    velocity.joint_velocity_jacobian_dot(m, d)
+    # body accelerations from parent to child body
+    velocity.compute_parent_to_child_accelerations(m, d)
+    # gyroscopic moment, coriolis acceleration
+    velocity.joint_independent_kinematics_vel(m, d)
+
+
+def skeleton_dynamics(m: Model, d: Data):
+    """Acceleration with prescribed totals in ufrc_total and body_F, without collision or force assembly."""
+    if m.opt.fused:
+        stages = fused.get(m, d)
+        stages.kinematics(m, d)
+        stages.dynamics(m, d)
+    else:
+        _skeleton_position(m, d, False)
+        _skeleton_velocity(m, d)
+        realize_articulated_body_inertia(m, d)
+        compute_accelerations(m, d)
+
+
+@event_scope
+def realize_position(m: Model, d: Data, run_reset: bool = False, project: bool = False):
+    """ Position-dependent computations. project (implied by run_reset) puts the state back on the constraints """
+    # If we requested a reset, let's make sure we're within the joint limits
+    if run_reset:
+        reset_qpos.fix_qpos_limits(m, d)
+        reset_qpos.fix_quaternions(m, d)
+
+    _skeleton_position(m, d, run_reset or project)
     # world positions for colliders, visuals, sites
     position.attachment_kinematics(m, d)
     # COM of body trees
@@ -78,16 +108,7 @@ def realize_position(m: Model, d: Data, run_reset: bool = False, project: bool =
 @event_scope
 def realize_velocity(m: Model, d: Data):
     """Velocity-dependent computations."""
-    # compute qdot = N(q) * u
-    velocity.calc_q_dot(m, d)
-    # body velocities
-    velocity.compute_body_velocities(m, d)
-    # derivative of the velocity Jacobian
-    velocity.joint_velocity_jacobian_dot(m, d)
-    # body accelerations from parent to child body
-    velocity.compute_parent_to_child_accelerations(m, d)
-    # gyroscopic moment, coriolis acceleration
-    velocity.joint_independent_kinematics_vel(m, d)
+    _skeleton_velocity(m, d)
     # world velocities for sites
     velocity.attachment_kinematics_vel(m, d)
     return
