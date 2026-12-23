@@ -9,9 +9,10 @@ import warp as wp
 from torch.autograd.function import once_differentiable
 from torch.utils.checkpoint import checkpoint
 
+from ._src.dynamics.adjoint import backward_dynamics
 from ._src.dynamics.diff_limits import limit_torques
+from ._src.kinematics.adjoint import backward_kinematics
 from ._src.pipeline import forward
-from ._src.pipeline.backward import backward
 from ._src.torch_util import torch_scope
 from .consts import BOLT_SIG_REAL
 from .loader.allocate_adjoint import allocate_adjoint
@@ -35,7 +36,8 @@ class _Acceleration(torch.autograd.Function):
         with system._context():
             # The next call may have overwritten every scratch array. Replay only this stage.
             system._evaluate(*ctx.saved_tensors)
-            adj = backward(system.model, system.data, system.adj, seed=wp.from_torch(seed.contiguous()))
+            adj = system._backward_dynamics(seed)
+            backward_kinematics(system.model, system.data, adj, adj.scratch.kinematics)
             bars = (adj.qpos, adj.qvel, adj.ufrc_total, adj.body_F, adj.body_C_contact)
             return (None, *(wp.to_torch(x).clone() if needed else None
                             for x, needed in zip(bars, ctx.needs_input_grad[1:])), None)
@@ -68,11 +70,14 @@ class _Rollout:
 
     def _init_muscles(self, model, nworld, rigid):
         from ._src.muscle.diff_contraction import CompliantTendonForce, RigidTendonForce
-        from ._src.muscle.diff_paths import PolynomialPaths
+        from ._src.muscle.diff_paths import PolynomialPaths, check_polynomial_paths
 
         if model.opt.activation_type not in (ActivationType.DGF, ActivationType.MILLARD):
             raise NotImplementedError("Expected DGF or Millard activation")
-        self.paths = PolynomialPaths(model)
+        if model.opt.fused:
+            check_polynomial_paths(model)
+        else:
+            self.paths = PolynomialPaths(model)
         device = model.mob_type.device
         # Snapshot the realized parameters, without changing the user's tendon configuration.
         metadata = model.muscle_metadata.numpy().copy()
@@ -88,6 +93,11 @@ class _Rollout:
                              muscle_metadata=wp.array(muscles, dtype=MuscleMetadata, device=device))
         self.force = RigidTendonForce(self.model) if rigid else CompliantTendonForce(self.model)
         self.skeleton = RigidBodyDynamics(self.model, nworld)
+
+        self._muscle_kernels = None
+        if self.model.opt.fused:
+            from ._src.cuda import muscle_adjoint
+            self._muscle_kernels = muscle_adjoint.prepare(self.model, self.skeleton.data)
 
         def parameter(name):
             return torch.as_tensor(metadata[name].copy(), device=self.skeleton.torch_device)
@@ -125,15 +135,23 @@ class _Rollout:
             rate = delta / torch.where(delta > 0, self._act * factor, self._deact / factor)
         return rate
 
-    def _paths(self, q, v, activation):
+    def _muscle_stage(self, q, v, activation, fiber=None):
         self._check(q, "q", (self.shape[0], self.model.nq))
         self._check(v, "v", (self.shape[0], self.model.nv))
         self._check(activation, "activation", self.shape)
-        return self.paths.compact(q, self.skeleton._map_speed(q, v))
-
-    def _torques(self, q, arms, force):
-        qforce = self.paths.generalized_force(arms, force)
-        return self.skeleton._map_speed(q, qforce, transpose=True)
+        qdot = self.skeleton._map_speed(q, v)
+        if self._muscle_kernels is not None:
+            from ._src.cuda.muscle_adjoint import MuscleStage
+            qforce, rate, length, speed = MuscleStage.apply(
+                self._muscle_kernels, self.model.muscle_metadata, q, qdot, activation, fiber)
+        else:
+            length, speed, arms = self.paths.compact(q, qdot)
+            if fiber is None:
+                force, rate = self.force(length, speed, activation), None
+            else:
+                force, rate = self.force(length, speed, activation, fiber)
+            qforce = self.paths.generalized_force(arms, force)
+        return self.skeleton._map_speed(q, qforce, transpose=True), rate, length, speed
 
     def limit_torques(self, q, v):
         """Generalized forces from coordinate and swing-twist limits, including stop damping."""
@@ -174,10 +192,13 @@ class RigidBodyDynamics:
     def _context(self):
         return torch_scope(self.torch_device)
 
-    def _evaluate(self, q, v, tau, body_force, contact_damping, dt):
+    def _set_motion(self, q, v):
+        wp.copy(self.data.qpos, wp.from_torch(q.detach().contiguous()))
+        wp.copy(self.data.qvel, wp.from_torch(v.detach().contiguous()))
+
+    def _set_loads(self, tau, body_force, contact_damping, dt):
         m, d = self.model, self.data
-        for array, tensor in ((d.qpos, q), (d.qvel, v), (d.ufrc_total, tau)):
-            wp.copy(array, wp.from_torch(tensor.detach().contiguous()))
+        wp.copy(d.ufrc_total, wp.from_torch(tau.detach().contiguous()))
         if body_force is None:
             d.body_F.zero_()
         else:
@@ -189,7 +210,21 @@ class RigidBodyDynamics:
             else:
                 wp.copy(d.body_C_contact, wp.from_torch(contact_damping.detach().contiguous(), dtype=wp.spatial_matrix))
                 wp.copy(d.actual_step_size, wp.from_torch(dt))
-        forward.skeleton_dynamics(m, d)
+
+    def _evaluate(self, q, v, tau, body_force, contact_damping, dt):
+        self._set_motion(q, v)
+        self._set_loads(tau, body_force, contact_damping, dt)
+        forward.skeleton_dynamics(self.model, self.data)
+
+    def _backward_dynamics(self, seed):
+        """Pull back the observed solve before adding any contact motion seeds."""
+        seed = wp.from_torch(seed.contiguous())
+        if self.model.opt.fused:
+            from ._src.cuda import pipeline
+            pipeline.get(self.model, self.data).stage_adjoint(self.model, self.data, seed, self.adj)
+        else:
+            backward_dynamics(self.model, self.data, seed, self.adj)
+        return self.adj
 
     def acceleration(self, q, v, tau, *, body_force=None, contact_damping=None, dt=None):
         """Return qacc. Optional ground-frame wrenches at body origins are ordered (moment, force)."""
@@ -279,8 +314,7 @@ class RigidTendonDynamics(_Rollout):
 
     def muscle_torques(self, q, v, activation):
         """Return muscle contributions in generalized speed coordinates, excluding passive joint forces."""
-        length, speed, arms = self._paths(q, v, activation)
-        return self._torques(q, arms, self.force(length, speed, activation))
+        return self._muscle_stage(q, v, activation)[0]
 
     def step(self, q, v, activation, excitation, dt):
         """Return updated positions, speeds and activation for one symplectic Euler substep."""
@@ -314,6 +348,10 @@ class ContactDynamics:
         return result if return_damping else result[:2]
 
     def _evaluate(self, q, v, contact_state, dt):
+        force, update, damping = self._forces(q, v, contact_state)
+        return force, self._next_state(contact_state, update, dt), damping
+
+    def _forces(self, q, v, contact_state):
         poses, velocities = self.kinematics(q, v)
         if contact_state is not None and (contact_state.device != q.device or contact_state.dtype != q.dtype):
             raise ValueError("contact_state must have the same dtype and device as q")
@@ -321,12 +359,13 @@ class ContactDynamics:
         # includes inactive pairs, so retaining every collision intermediate is expensive.
         if torch.is_grad_enabled() and any(
                 x is not None and x.requires_grad for x in (poses, velocities, contact_state)):
-            force, update, damping = checkpoint(self.forces.evaluate, poses, velocities, contact_state, self.implicit,
-                                       use_reentrant=False, preserve_rng_state=False)
-        else:
-            force, update, damping = self.forces.evaluate(poses, velocities, contact_state, self.implicit)
+            return checkpoint(self.forces.evaluate, poses, velocities, contact_state, self.implicit,
+                              use_reentrant=False, preserve_rng_state=False)
+        return self.forces.evaluate(poses, velocities, contact_state, self.implicit)
+
+    def _next_state(self, contact_state, update, dt):
         if self._settle is None:
-            return force, update, damping
+            return update
         # Match _next_stl_contact_state. The anchor is a discrete update, not an Euler rate.
         if isinstance(dt, torch.Tensor):
             x = (update[..., 0] / dt.clamp_min(BOLT_SIG_REAL) / self._settle).clamp(0, 1)
@@ -336,7 +375,7 @@ class ContactDynamics:
             sliding = x * x * x * (10 + x * (6 * x - 15))
         else:
             sliding = contact_state[..., 0]
-        return force, torch.cat((sliding.unsqueeze(-1), update[..., 1:]), dim=-1), damping
+        return torch.cat((sliding.unsqueeze(-1), update[..., 1:]), dim=-1)
 
 
 class State(NamedTuple):
@@ -379,6 +418,7 @@ class Simulator(_Rollout):
             self._motor_min = field("min_activation")
             self._motor_max = field("max_activation")
             tau = field("activation_time_constant")
+            self._motor_time = tau
             self._instant = tau == 0
             self._motor_tau = torch.where(self._instant, 1., tau)
 
@@ -467,9 +507,7 @@ class Simulator(_Rollout):
             raise ValueError("model has no muscles")
         q, v, a, fiber, _, _ = state
         self._check(fiber, "fiber", self.shape)
-        length, speed, arms = self._paths(q, v, a)
-        force, rate = self.force(length, speed, a, fiber)
-        return self._torques(q, arms, force), rate
+        return self._muscle_stage(q, v, a, fiber)[:2]
 
     def step(self, state, excitation, dt):
         """Advance one step. Append motor excitations after muscle excitations or applied generalized forces."""

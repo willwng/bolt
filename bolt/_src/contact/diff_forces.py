@@ -128,10 +128,11 @@ class _HuntCrossley:
         basis[types == GeomType.CAPSULE, 2] = size[types == GeomType.CAPSULE, 1]
         self.axis = _rotate(local[:, 3:], tensor(basis))[None]
         self.radius = tensor(size[:, :1])
-        self.groups, rows = [], []
+        self.groups, rows, pair_rows = [], [], []
         for kind, pairs in groups.items():
             i, j = np.asarray(pairs).T
             self.groups.append((kind, tensor(i).long(), tensor(j).long()))
+            pair_rows.extend(range(len(rows), len(rows) + len(pairs)))
             rows.extend(pairs)
             if kind[1] == GeomType.CAPSULE and kind[0] != GeomType.SPHERE:
                 rows.extend(pairs)
@@ -151,6 +152,13 @@ class _HuntCrossley:
         self.dissipation = combine(m.geom_dissipation)
         self.transition = combine(m.geom_transition_velocity)
         self.us, self.ud, self.uv = combine(m.geom_friction).split(1, dim=-1)
+
+        self.packed = None
+        # The primitive capsule solver divides by the squared half-length.
+        # Keep the guarded Torch path for degenerate segments.
+        if m.opt.fused and (size[types == GeomType.CAPSULE, 1] > 0).all():
+            from .diff_hunt_crossley import prepare
+            self.packed = prepare(m, self, [rows[r] for r in pair_rows], pair_rows)
 
     def _damping(self, fn, normal, vt, speed, transverse):
         # Match hunt_crossley.py, including the absolute slope on the falling branch.
@@ -263,12 +271,21 @@ class ContactForces:
         return self.evaluate(poses, velocities, contact_state, False)[:2]
 
     def evaluate(self, poses, velocities, contact_state, implicit):
-        out = torch.zeros_like(velocities)
         damping = None
-        if self.hc is not None:
+        if self.hc is not None and self.hc.packed is not None and poses.dtype == torch.float32:
+            from .diff_hunt_crossley import PairForces
+            out, matrix = PairForces.apply(self.hc.packed, poses.contiguous(), velocities.contiguous(), implicit)
             if implicit:
-                damping = velocities.new_zeros((*velocities.shape, 6))
-            self.hc(poses, velocities, out, damping)
+                damping = matrix
+            if self.stateful is not None:
+                # Stateful contacts accumulate in place. Preserve the saved pair output.
+                out = out.clone()
+        else:
+            out = torch.zeros_like(velocities)
+            if self.hc is not None:
+                if implicit:
+                    damping = velocities.new_zeros((*velocities.shape, 6))
+                self.hc(poses, velocities, out, damping)
         if self.stateful is None:
             return out, poses.new_empty((poses.shape[0], 0, 3)), damping
         if contact_state is None or contact_state.shape != (poses.shape[0], self.stateful.body.numel(), 3):

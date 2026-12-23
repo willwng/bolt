@@ -8,14 +8,18 @@ from bolt.tools.generate_polynomial_evaluator import polynomial_exponents
 from bolt.types import Model
 
 
+def check_polynomial_paths(model: Model):
+    if not model.nmuscle or sum(group.size for group in model.muscle_fn_groups) != model.nmuscle:
+        raise ValueError("PolynomialPaths requires function-based paths for every muscle")
+
+
 class PolynomialPaths:
     """Share monomials between muscles and between lengths and their partial derivatives."""
 
     def __init__(self, model: Model):
         self.nq = model.nq
         self.nmuscle = model.nmuscle
-        if not model.nmuscle or sum(group.size for group in model.muscle_fn_groups) != model.nmuscle:
-            raise ValueError("PolynomialPaths requires function-based paths for every muscle")
+        check_polynomial_paths(model)
         self.device = torch.device(wp.device_to_torch(model.fn_path_term_coeffs.device))
         coefficients = model.fn_path_term_coeffs.numpy()
         starts = model.fn_path_term_start.numpy()

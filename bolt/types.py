@@ -1268,13 +1268,14 @@ class Data:
 
 @dataclass
 class KinematicsScratch:
-    """Private gradient views and Warp launch arguments bound to the original arrays."""
+    """Kinematics gradient outputs and optional Warp stage buffers bound to the original arrays."""
 
     model: Model
     data: Data
     primals: dict[str, wp.array]
     buffers: dict[str, wp.array]
     stages: list[dict]
+    velocity_only: bool = False
 
 
 @dataclass

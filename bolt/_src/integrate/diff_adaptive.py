@@ -48,30 +48,52 @@ def _normalize(sim, q):
     return torch.cat([*parts, q[:, start:]], dim=1) if parts else q
 
 
-def _rates(sim, state, control, h, *, euler):
-    q, v, a, fiber, motor, contact = state
-    primary = control[:, :sim.primary_width]
+class _Stage(NamedTuple):
+    """Step-size independent inputs to the acceleration solve and state update."""
+
+    tau: torch.Tensor
+    wrench: torch.Tensor | None
+    damping: torch.Tensor | None
+    adot: torch.Tensor
+    rate: torch.Tensor
+    motor_dot: torch.Tensor
+    update: torch.Tensor | None
+    coefficients: tuple | None
+
+    def acceleration(self, sim, state, h):
+        return sim.skeleton.acceleration(state.q, state.v, self.tau, body_force=self.wrench,
+                                         contact_damping=self.damping, dt=h)
+
+
+def _joint_loads(sim, state, control):
+    """Generalized forces and muscle outputs, independent of contact kinematics."""
+    q, v, a, fiber, motor, _ = state
+    if sim.model.nmuscle:
+        tau, rate, length, speed = sim._muscle_stage(q, v, a, fiber)
+    else:
+        tau = control[:, :sim.primary_width]
+        rate = length = speed = None
+    if sim.model.nactuator:
+        tau = tau + sim.motor_torques(motor)
+    return tau + sim._passive(q, v), rate, length, speed
+
+
+def _forces(sim, state, control, *, euler):
+    tau, rate, length, speed = _joint_loads(sim, state, control)
+    wrench = damping = update = None
+    if sim.contacts is not None:
+        wrench, update, damping = sim.contacts._forces(state.q, state.v, state.contact)
+    a, fiber = state.activation, state.fiber
     coefficients = None
     if sim.model.nmuscle:
-        adot = sim._activation_rate(a, primary)
-        length, speed, arms = sim._paths(q, v, a)
-        force, rate = sim.force(length, speed, a, fiber)
-        tau = sim._torques(q, arms, force)
+        adot = sim._activation_rate(a, control[:, :sim.primary_width])
         opt = sim.model.opt
         if euler and (opt.linearly_implicit_fibers or opt.richardson_extrapolation):
             coefficients = FiberCoefficients.apply(sim.model.muscle_metadata, length, speed, a, adot, fiber, rate)
     else:
-        tau, adot, rate = primary, a, fiber
-    if sim.model.nactuator:
-        tau = tau + sim.motor_torques(motor)
-    motor_dot = sim._motor_rate(motor, control)
-    wrench = damping = None
-    if sim.contacts is not None:
-        wrench, update, damping = sim.contacts._evaluate(q, v, contact, h)
-        if euler:
-            contact = update
-    acc = sim.skeleton.acceleration(q, v, tau + sim._passive(q, v), body_force=wrench, contact_damping=damping, dt=h)
-    return (None if euler else sim.skeleton._map_speed(q, v), acc, adot, rate, motor_dot), contact, coefficients
+        adot, rate = a, fiber
+    motor_dot = sim._motor_rate(state.motor, control)
+    return _Stage(tau, wrench, damping, adot, rate, motor_dot, update, coefficients)
 
 
 def _muscles(sim, a, fiber):
@@ -81,33 +103,46 @@ def _muscles(sim, a, fiber):
     return a, fiber
 
 
-def _euler(sim, state, control, h, gate):
-    (_, acc, adot, rate, motor_dot), contact, coeff = _rates(sim, state, control, h, euler=True)
+def _euler(sim, state, forces, h, gate, acc=None):
+    if acc is None:
+        acc = forces.acceleration(sim, state, h)
+    contact = state.contact
+    if forces.update is not None:
+        contact = sim.contacts._next_state(contact, forces.update, h)
+    rate, coeff = forces.rate, forces.coefficients
     if coeff is not None and sim.model.opt.linearly_implicit_fibers:
         jac, drift, _ = coeff
         stiff = -gate * jac > .5
         denom = torch.where(stiff, 1 - h * jac, 1.)
         rate = torch.where(stiff, (rate + h * drift) / denom, rate)
-    a, fiber = _muscles(sim, state.activation + h * adot, state.fiber + h * rate)
-    motor = sim._clamp_motor(state.motor + h * motor_dot)
+    a, fiber = _muscles(sim, state.activation + h * forces.adot, state.fiber + h * rate)
+    motor = sim._clamp_motor(state.motor + h * forces.motor_dot)
     v = state.v + h * acc
     q = sim.skeleton._map_speed(state.q, v, dt=h)
-    return type(state)(q, v, a, fiber, motor, contact), None if coeff is None else coeff[2]
+    return type(state)(q, v, a, fiber, motor, contact), acc
 
 
 def _step_doubling(sim, state, control, h, trial):
     extrap = sim.model.opt.richardson_extrapolation
-    full = None
+    # Both estimates start at the same state. Only implicit friction
+    # changes the acceleration solve when the step size is halved.
+    start = _forces(sim, state, control, euler=True)
+    full = acc = None
     if trial or extrap:
-        full, _ = _euler(sim, state, control, h, h)
-    gate = h if extrap else h * .5
-    mid, first = _euler(sim, state, control, h * .5, gate)
-    half, second = _euler(sim, mid, control, h * .5, gate)
+        full, acc = _euler(sim, state, start, h, h)
+        if start.damping is not None:
+            acc = None
+    half_h = h * .5
+    gate = h if extrap else half_h
+    mid, _ = _euler(sim, state, start, half_h, gate, acc)
+    midpoint = _forces(sim, mid, control, euler=True)
+    half, _ = _euler(sim, mid, midpoint, half_h, gate)
     result = half
     if extrap:
         q, v, a, fiber = (2 * x - y for x, y in zip(half[:4], full[:4]))
         if sim.model.nmuscle:
-            fiber = torch.where(first.bool() | second.bool(), half.fiber, fiber)
+            kink = start.coefficients[2].bool() | midpoint.coefficients[2].bool()
+            fiber = torch.where(kink, half.fiber, fiber)
         a, fiber = _muscles(sim, a, fiber)
         result = type(state)(_normalize(sim, q), v, a, fiber, half.motor, half.contact)
     return result, half, full
@@ -115,7 +150,9 @@ def _step_doubling(sim, state, control, h, trial):
 
 def _merson(sim, state, control, h):
     def rates(y):
-        return _rates(sim, y, control, h, euler=False)[0]
+        forces = _forces(sim, y, control, euler=False)
+        acc = forces.acceleration(sim, y, h)
+        return sim.skeleton._map_speed(y.q, y.v), acc, forces.adot, forces.rate, forces.motor_dot
 
     def stage(divisor, *terms):
         derivatives = list(k0)

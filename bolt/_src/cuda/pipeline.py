@@ -53,6 +53,13 @@ BOLT_DYN bolt_dyn_adjoint(const __grid_constant__ bolt::DynArgs a, int n, const 
                           float implicit_step_scale) {
     bolt::dyn_adjoint_kernel(a, n, seed, lambda, B, eta, W, T, implicit_step_scale);
 }
+BOLT_DYN bolt_dyn_stage_adjoint(const __grid_constant__ bolt::DynArgs a, int n, const float* seed, float* lambda,
+                                wp::spatial_vector* B, wp::spatial_vector* H, wp::spatial_vector* gyro,
+                                wp::spatial_vector* coriolis, wp::vec3* phi, bolt::SpatialInertia* Mk,
+                                bolt::mat66* contact) {
+    bolt::dyn_adjoint_kernel<true>(a, n, seed, lambda, B, nullptr, nullptr, nullptr, 1.f,
+                                   {H, gyro, coriolis, phi, Mk, contact});
+}
 extern "C" __global__ void bolt_muscle_params(const __grid_constant__ bolt::MusArgs a) {
     const int m = blockIdx.x * blockDim.x + threadIdx.x;
     if (m < mmodel::NM)
@@ -163,6 +170,7 @@ class FusedPipeline:
         dyn = stage + (ARG_FLOAT,)
         self._dyn = {False: module.kernel("bolt_dyn", dyn), True: module.kernel("bolt_dyn_obs", dyn)}
         self._dyn_adjoint = module.kernel("bolt_dyn_adjoint", stage + (ARG_PTR,) * 6 + (ARG_FLOAT,))
+        self._dyn_stage_adjoint = module.kernel("bolt_dyn_stage_adjoint", stage + (ARG_PTR,) * 9)
         # What the attempts read of the fiber states' derivatives beyond their values (bolt::FiberStep, 3 words per
         # muscle), from the muscle kernel's dynamics pass: only for the options that need it
         fibers = self.integrator_options[0]
@@ -255,6 +263,18 @@ class FusedPipeline:
         self._launch(self._dyn_adjoint, self.skeleton.dyn_warps, d, args.pack(args.DYN, m, d), d.nworld, seed,
                      adj.ufrc_total, adj.body_F, adj.eta, adj.scratch.W, adj.scratch.T, float(implicit_step_scale),
                      worlds_per_warp=self.skeleton.dyn_worlds_per_warp)
+
+    def stage_adjoint(self, m, d, seed, adj):
+        """Torch stages evaluate every world. Adaptive replay applies its identity mask outside the solve."""
+        if m.ncoupler:
+            raise NotImplementedError("Torch stage gradients require independent coordinates")
+        # No direct coupler contributions to the kinematics seeds.
+        adj.qvel.zero_()
+        if adj.cst_fn_output.size:
+            adj.cst_fn_output.zero_()
+        self._launch(self._dyn_stage_adjoint, self.skeleton.dyn_warps, d, args.pack(args.DYN, m, d), d.nworld,
+                     seed, adj.ufrc_total, adj.body_F, adj.mob_H, adj.body_gyro_force, adj.mob_coriolis_acc,
+                     adj.mob_phi, adj.body_Mk_G, adj.body_C_contact, worlds_per_warp=self.skeleton.dyn_worlds_per_warp)
 
     # --- the pipeline ---
 

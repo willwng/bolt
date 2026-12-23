@@ -87,8 +87,21 @@ def _local_kernel(kernel):
 
 
 def allocate_kinematics_scratch(m, d, *, velocity_only=False, adj=None):
-    """Bind local reverse launches once. Contact-only callers supply a subset of Data."""
-    scratch = KinematicsScratch(m, d, {"integration_done": d.integration_done}, {}, [])
+    """Native CUDA keeps intermediates on chip. Only Warp needs the per-stage arrays."""
+    outputs = {name: getattr(adj, name) if adj is not None else wp.empty_like(getattr(d, name))
+               for name in ("qpos", "qvel")}
+    scratch = KinematicsScratch(m, d, {"integration_done": d.integration_done}, outputs, [], velocity_only)
+    if m.opt.fused:
+        from ..cuda import kinematics_adjoint
+        kinematics_adjoint.prepare(scratch)
+    else:
+        _bind_warp(scratch)
+    return scratch
+
+
+def _bind_warp(scratch):
+    """Bind local reverse launches once, including after switching backends."""
+    m, d = scratch.model, scratch.data
     aliases = {}
 
     def stage(kernel, model, inputs, outputs, count=m.nbody, tree=False):
@@ -96,14 +109,12 @@ def allocate_kinematics_scratch(m, d, *, velocity_only=False, adj=None):
             return
         reads, writes = inputs.split(), outputs.split()
         for name in reads + writes:
-            if name not in scratch.buffers:
+            if name not in aliases:
                 a = getattr(d, name)
                 # Warp views (e.g. qpos[w]) route gradients through the
                 # source array's grad pointer. Bind it on a private alias.
                 scratch.primals[name] = a
-                if adj is not None and name in ("qpos", "qvel"):
-                    scratch.buffers[name] = getattr(adj, name)
-                else:
+                if name not in scratch.buffers:
                     scratch.buffers[name] = wp.empty_like(a)
                 aliases[name] = wp.array(ptr=a.ptr, dtype=a.dtype, shape=a.shape, strides=a.strides,
                                          device=a.device, grad=scratch.buffers[name]) if a.size else a
@@ -141,8 +152,8 @@ def allocate_kinematics_scratch(m, d, *, velocity_only=False, adj=None):
     # A polynomial coupler can be the only user of custom functions.
     if (m.npolyfn or m.nsplinefn) and 'cst_fn_output' not in scratch.buffers:
         scratch.buffers['cst_fn_output'] = wp.empty_like(d.cst_fn_output)
-    if velocity_only:
-        return scratch
+    if scratch.velocity_only:
+        return
     stage(vel._across_joint_velocity_jacobian_dot, joint,
           'qvel mob_scratch body_V_FM mob_H_FM', 'mob_HDot_FM')
     stage(vel._parent_to_child_joint_velocity_jacobian_in_ground_dot, ground,
@@ -152,13 +163,15 @@ def allocate_kinematics_scratch(m, d, *, velocity_only=False, adj=None):
     stage(vel._gyroscopic_forces, 'body_mass', 'body_V_GB body_Mk_G', 'body_gyro_force')
     stage(vel._coriolis_acceleration, 'body_parentid', 'mob_phi body_V_GB body_VD_PB_G',
           'mob_coriolis_acc body_total_coriolis_acc', tree=True)
-    return scratch
 
 
-def backward_kinematics(m, d, adj, scratch):
+def backward_kinematics(m, d, adj, scratch, *, motion=None):
     """Overwrite adj.qpos, adding to the direct coupler contribution in adj.qvel."""
     names = ('mob_H', 'mob_phi', 'body_Mk_G', 'body_gyro_force', 'mob_coriolis_acc', 'cst_fn_output', 'qvel')
-    bars = kinematics_vjp(scratch, {name: getattr(adj, name) for name in names})
+    seeds = {name: getattr(adj, name) for name in names}
+    if motion is not None:
+        seeds["mob_X_GB"], seeds["body_V_GB"] = motion
+    bars = kinematics_vjp(scratch, seeds)
     for name in ("qpos", "qvel"):
         if getattr(adj, name) is not bars[name]:
             wp.copy(getattr(adj, name), bars[name])
@@ -170,6 +183,13 @@ def kinematics_vjp(scratch, seeds):
     if any(getattr(d, name) is not array for name, array in scratch.primals.items()):
         raise ValueError("KinematicsScratch requires the original Data arrays")
     bars = scratch.buffers
+    if m.opt.fused:
+        from ..cuda import kinematics_adjoint
+        if kinematics_adjoint.supports(scratch, seeds):
+            kinematics_adjoint.launch(scratch, seeds)
+            return bars
+    if not scratch.stages:
+        _bind_warp(scratch)
     for name, buf in scratch.buffers.items():
         if name in seeds:
             if buf is not seeds[name]:

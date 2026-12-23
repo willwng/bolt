@@ -8,6 +8,8 @@ from models import (
     FN_PATH_FILE,
     FN_PATH_MODEL,
     STANDING_PELVIS_HEIGHT,
+    extra_bodies_model,
+    joint_types_model,
     model_path,
     stateful_contact_model,
 )
@@ -122,8 +124,52 @@ def test_contact_backprop_through_body_force(implicit):
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA required for fused parity")
-@pytest.mark.parametrize("adaptive,implicit", [(False, False), (True, False), (True, True)])
-def test_fused_mixed_feedback(adaptive, implicit):
+@pytest.mark.parametrize("implicit", [False, True])
+def test_stage_adjoint(implicit):
+    """Compare every Torch input gradient with the full observed dynamics adjoint."""
+    from bolt._src.pipeline.backward import backward
+
+    lr = bolt.load_model(model_path(FN_PATH_MODEL), 5, bolt.IntegratorType.EULER_ADAPTIVE, False, FN_PATH_FILE)
+    m, d = lr.model, lr.data
+    m.opt.implicit_friction_damping = implicit
+    bolt.set_fused(m, d, True)
+    system = dbolt.RigidBodyDynamics(m, d.nworld)
+    q = bolt.joint_positions(d).clone()
+    gen = torch.Generator(device=q.device).manual_seed(427)
+
+    def random(*shape):
+        return torch.randn(*shape, device=q.device, generator=gen)
+
+    v = random(d.nworld, m.nv)
+    tau = random(*v.shape)
+    force = random(d.nworld, m.nbody, 6)
+    inputs = [q, v, tau, force]
+    kwargs = {}
+    if implicit:
+        damping = torch.diag_embed(random(*force.shape).square())
+        inputs.append(damping)
+        kwargs = {"contact_damping": damping, "dt": DT}
+    for x in inputs:
+        x.requires_grad_()
+    acc = system.acceleration(q, v, tau, body_force=force, **kwargs)
+    seed = random(*v.shape)
+    with system._context():
+        adj = backward(system.model, system.data, system.adj, seed=wp.from_torch(seed))
+        bars = [adj.qpos, adj.qvel, adj.ufrc_total, adj.body_F]
+        if implicit:
+            bars.append(adj.body_C_contact)
+        expected = [wp.to_torch(x).clone() for x in bars]
+        for x in bars:
+            wp.to_torch(x).fill_(float("nan"))
+    for grad, ref in zip(torch.autograd.grad(acc, inputs, seed), expected):
+        torch.testing.assert_close(grad, ref, rtol=2.e-5, atol=2.e-5)
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA required for fused parity")
+@pytest.mark.parametrize("adaptive,implicit,contacts", [
+    (False, False, True), (True, False, True), (True, True, True), (True, False, False),
+])
+def test_fused_mixed_feedback(adaptive, implicit, contacts):
     """Compare a full contact rollout and its policy gradients across the two ABA backends."""
     lr = bolt.load_model(model_path(FN_PATH_MODEL), 5, bolt.IntegratorType.EULER_ADAPTIVE, False, FN_PATH_FILE)
     m, d = lr.model, lr.data
@@ -141,7 +187,7 @@ def test_fused_mixed_feedback(adaptive, implicit):
     m.coordinate_limit_force.assign(limits)
 
     def evaluate():
-        sim = dbolt.Simulator(m, d.nworld)
+        sim = dbolt.Simulator(m, d.nworld, contacts=contacts)
         state = sim.state(d)
         state.q.requires_grad_()
         q0 = state.q
@@ -166,6 +212,26 @@ def test_fused_mixed_feedback(adaptive, implicit):
         torch.testing.assert_close(got, ref, atol=1e-4 * ref.abs().max().item(), rtol=1e-4)
 
 
+def _native_merson_steps(m, d, dt):
+    """Run the native attempt loop eagerly to record the accepted steps for replay."""
+    from bolt._src.integrate import adaptive_common, rk_adaptive
+    from bolt._src.pipeline import forward
+    from bolt._src.pipeline.step import increment_next_time
+
+    forward.fwd(m, d)
+    increment_next_time(m, d, dt)
+    adaptive_common.begin_step(d, continuing=False)
+    rows = []
+    while d.nintegrating.numpy()[0]:
+        rk_adaptive.attempt_adaptive_step(m, d)
+        # Finished worlds have zero actual_step_size on subsequent attempts.
+        h = torch.where(wp.to_torch(d.step_accepted), wp.to_torch(d.actual_step_size), 0.)
+        if h.any():
+            rows.append(h)
+    bolt.check_integration(d)
+    return torch.stack(rows)
+
+
 @pytest.mark.parametrize("method,extrapolate", [
     (bolt.IntegratorType.EULER_ADAPTIVE, False),
     (bolt.IntegratorType.EULER_ADAPTIVE, True),
@@ -185,9 +251,25 @@ def test_adaptive_muscle(tmp_path, method, extrapolate):
     state = sim.state(d)
     control = wp.to_torch(d.m_excitations).clone().requires_grad_()
     result, schedule = sim.adaptive_step(state, control, .0002)
-    bolt.rollout(m, d, .0002, 1)
-    bolt.check_integration(d)
-    for x, y in zip(result, sim.state(d)):
+    if method == bolt.IntegratorType.RK_MERSON_ADAPTIVE:
+        steps = _native_merson_steps(m, d, .0002)
+        torch.testing.assert_close(schedule.attempts, wp.to_torch(d.steps_attempted))
+        torch.testing.assert_close(schedule.steps, steps, atol=1.e-8, rtol=.001)
+        # Sliding depends on anchor displacement / last step duration. A few
+        # nanoseconds of schedule drift matter on the ~2 us final step here.
+        # Check all other outputs independently, then compare the full contact
+        # state (including sliding) at identical accepted step sizes.
+        with torch.no_grad():
+            matched = sim.replay(state, control, schedule._replace(steps=steps))
+        torch.testing.assert_close(matched.contact, sim.state(d).contact, atol=.0001, rtol=.001)
+        actual, expected = result, sim.state(d)
+        torch.testing.assert_close(actual.contact[..., 1:], expected.contact[..., 1:], atol=.0001, rtol=.001)
+        actual, expected = actual[:-1], expected[:-1]
+    else:
+        bolt.rollout(m, d, .0002, 1)
+        bolt.check_integration(d)
+        actual, expected = result, sim.state(d)
+    for x, y in zip(actual, expected):
         torch.testing.assert_close(x, y, atol=.0001, rtol=.001)
     final, second = sim.adaptive_step(result, control, .0002, integrator_state=schedule.integrator_state)
     torch.testing.assert_close(second.integrator_state.time, torch.full_like(second.integrator_state.time, .0004))
@@ -215,6 +297,16 @@ def test_fused_adaptive_tape(tmp_path, monkeypatch):
     sim = dbolt.Simulator(m, d.nworld)
     initial = sim.state(d)
     initial.q.requires_grad_()
+    initial.contact.requires_grad_()
+
+    def redundant_kinematics(*args):
+        pytest.fail("adaptive contact must reuse the skeleton stage")
+
+    def redundant_solve(*args):
+        pytest.fail("reverse replay must reuse each half step's observed dynamics")
+
+    monkeypatch.setattr(sim.contacts.kinematics, "_evaluate", redundant_kinematics)
+    monkeypatch.setattr(sim.skeleton, "_evaluate", redundant_solve)
     excitation = torch.full_like(initial.activation, .28, requires_grad=True)
     history = IntegratorState.snapshot(d)
     history.step_size.copy_(initial.q.new_tensor([.01, 1.e-5, 4.e-5]))
@@ -234,7 +326,8 @@ def test_fused_adaptive_tape(tmp_path, monkeypatch):
     expected = reference.replay(initial, excitation, schedule)
 
     def gradients(state):
-        return torch.autograd.grad(state.v.square().mean() + state.fiber.mean(), (initial.q, excitation))
+        loss = state.v.square().mean() + state.fiber.mean() + state.contact.square().mean()
+        return torch.autograd.grad(loss, (initial.q, initial.contact, excitation))
 
     ref_grads = gradients(expected)
     for actual in (out, replay):
@@ -324,3 +417,155 @@ def test_motor_time_constants_and_shared_dof():
     torch.testing.assert_close(du, motor.new_tensor([[-20., 4.]]))
     neutral = sim.step(state, state.activation, .001)
     torch.testing.assert_close(neutral.motor, motor.new_tensor([[.5, .59]]))
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA required for fused parity")
+@pytest.mark.parametrize("rigid,width", [(False, 1), (True, 1), (False, 2), (False, 4), (True, 4)])
+def test_fused_muscle_stage(monkeypatch, rigid, width):
+    """Exercise the moment-arm Hessian, rate and direct path seeds independently of the solver."""
+    from bolt._src.cuda import muscle_adjoint
+
+    # Exercise all tile sizes on small, independently perturbed batches.
+    monkeypatch.setattr(muscle_adjoint, "_tile_width", lambda *_: width)
+    lr = bolt.load_model(model_path(FN_PATH_MODEL), 7 * width, bolt.IntegratorType.EULER_ADAPTIVE, False, FN_PATH_FILE)
+    m, d = lr.model, lr.data
+    bolt.set_fused(m, d, False)
+    d.m_act.fill_(.12)
+    d.world_reset.fill_(True)
+    bolt.reset(m, d)
+    state = dbolt.Simulator(m, d.nworld, contacts=False).state(d)
+    generator = torch.Generator(device=state.q.device).manual_seed(318)
+
+    def random(x):
+        return torch.randn(x.shape[::-1], device=x.device, generator=generator).T
+
+    q = state.q + .005 * random(state.q)
+    q[0] = state.q[0]  # includes zero coordinates
+    inputs = [q, random(state.v), state.activation + .01 * random(state.activation)]
+    if not rigid:
+        inputs.append(state.fiber)
+    for x in inputs:
+        x.requires_grad_()
+
+    cls = dbolt.RigidTendonDynamics if rigid else dbolt.Simulator
+    reference = cls(m, d.nworld)._muscle_stage(*inputs)
+    bolt.set_fused(m, d, True)
+    actual = cls(m, d.nworld)._muscle_stage(*inputs)
+    if rigid:
+        reference, actual = reference[:1], actual[:1]
+    seeds = tuple(random(x) for x in reference)
+    expected = (*reference, *torch.autograd.grad(reference, inputs, seeds))
+    observed = (*actual, *torch.autograd.grad(actual, inputs, seeds))
+    for got, ref in zip(observed, expected):
+        torch.testing.assert_close(got, ref, atol=1e-4 * ref.abs().max().item(), rtol=1e-4)
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA required for packed Euler")
+@pytest.mark.parametrize("implicit,activation", [(True, bolt.ActivationType.DGF), (False, bolt.ActivationType.MILLARD)])
+def test_packed_euler_update(tmp_path, implicit, activation):
+    """Compare every state component and independent force seed, including stiff drift."""
+    from bolt._src.cuda.diff_integrator import _pack
+    from bolt._src.cuda.euler_adjoint import EulerStep, prepare
+    from bolt._src.integrate.diff_adaptive import _euler, _Stage
+    from bolt._src.muscle.diff_fiber import FiberCoefficients
+
+    path = (stateful_contact_model(str(tmp_path)) if implicit else
+            extra_bodies_model(str(tmp_path), joint_types_model(str(tmp_path))))
+    sim, data, _ = _setup(path, STANDING_PELVIS_HEIGHT[FN_PATH_MODEL], True)
+    sim.model.opt.linearly_implicit_fibers = implicit
+    sim.model.opt.activation_type = activation
+    initial = sim.state(data)
+    generator = torch.Generator(device=initial.q.device).manual_seed(318)
+
+    def random(x):
+        return torch.randn(x.shape, device=x.device, generator=generator)
+
+    h = initial.q.new_tensor([0., .0001, .002])
+    initial.v.add_(random(initial.v))
+    if not implicit:
+        # Include off-axis quaternion and ellipsoid terms in the pullback.
+        assert sim.skeleton._rotations
+        initial.q.add_(.01 * random(initial.q))
+    _, rate, length, speed = sim._muscle_stage(*initial[:4])
+    x = _pack(initial)
+    u = torch.rand((len(x), sim.control_width), device=x.device, generator=generator)
+    update = random(initial.contact)
+    if update.numel():
+        update[..., 0] = .4 * h[:, None] * sim.contacts._settle
+    inputs = [x, u, random(initial.v), rate, length.contiguous(), speed, update]
+    for t in inputs:
+        t.requires_grad_()
+    x, u, acc, rate, length, speed, update = inputs
+    parts = x.split([t.flatten(1).shape[1] for t in initial], dim=1)
+    state = sim._realize_motors(dbolt.State(*parts[:-1], parts[-1].reshape_as(initial.contact)), u)
+    with sim.skeleton._context():
+        adot = sim._activation_rate(state.activation, u[:, :sim.primary_width])
+        coeff = None
+        if implicit:
+            coeff = FiberCoefficients.apply(sim.model.muscle_metadata, length, speed, state.activation, adot,
+                                           state.fiber, rate)
+            assert (-h[:, None] * coeff[0] > .5).any()
+        forces = _Stage(None, None, None, adot, rate, sim._motor_rate(state.motor, u), update, coeff)
+        ref = _pack(_euler(sim, state, forces, h[:, None], h[:, None], acc)[0])
+        out = EulerStep.apply(prepare(sim), x, u, h, acc, rate, length, speed, update)
+        seed = random(ref)
+        expected = torch.autograd.grad(ref, inputs, seed, allow_unused=True)
+        actual = torch.autograd.grad(out, inputs, seed, allow_unused=True)
+    torch.testing.assert_close(out, ref, atol=2.e-6, rtol=2.e-5)
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want, atol=2.e-5, rtol=2.e-4)
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA required for packed stage inputs and loads")
+@pytest.mark.parametrize("muscles", [True, False])
+def test_packed_stage_loads(tmp_path, muscles):
+    """Check both sides of N(q), passive loads and the packed state pullback."""
+    from bolt._src.cuda.diff_integrator import _pack
+    from bolt._src.cuda.euler_adjoint import StageInputs, StageLoads, prepare
+
+    path = (extra_bodies_model(str(tmp_path), joint_types_model(str(tmp_path))) if muscles else
+            stateful_contact_model(str(tmp_path)))
+    sim, data, _ = _setup(path, STANDING_PELVIS_HEIGHT[FN_PATH_MODEL], True)
+    state = sim.state(data)
+    if not muscles:
+        # Retain the same joints, motors and contacts but supply net torques.
+        sim.model.nmuscle = 0
+        sim.primary_width = sim.model.nv
+        sim.control_width = sim.primary_width + sim.model.nactuator
+        state = state._replace(activation=state.activation[:, :0], fiber=state.fiber[:, :0])
+    # Both motors drive the same coordinate. The first is instantaneous.
+    sim._motor_dof[1] = sim._motor_dof[0]
+    sim._motor_time[:] = state.q.new_tensor([0., .01])
+    sim._instant = sim._motor_time == 0
+    sim._stiffness[sim._motor_dof[0]] = 7.
+    generator = torch.Generator(device=state.q.device).manual_seed(21)
+
+    def random(shape):
+        return torch.randn(shape, device=state.q.device, generator=generator)
+
+    x = _pack(state)
+    x = (x + .1 * random(x.shape)).requires_grad_()
+    u = random((len(x), sim.control_width)).requires_grad_()
+    force = random(state.q.shape).requires_grad_() if muscles else None
+    limits = random(state.v.shape).requires_grad_()
+    inputs = (x, u, limits, force) if muscles else (x, u, limits)
+    with sim.skeleton._context():
+        kernels = prepare(sim)
+        for initial in (True, False):
+            fields = x.split([t.flatten(1).shape[1] for t in state], dim=1)
+            ref = dbolt.State(*fields[:-1], fields[-1].reshape_as(state.contact))
+            q, v, a, s, motor, contact = ref
+            qdot = sim.skeleton._map_speed(q, v) if muscles else q[:, :0]
+            active = sim.skeleton._map_speed(q, force, transpose=True) if muscles else u[:, :sim.primary_width]
+            realized = sim._realize_motors(ref, u).motor if initial else motor
+            spring = sim._stiffness * (sim._rest - q.index_select(1, sim._spring_idx))
+            tau = active + sim.motor_torques(realized) + (spring - sim._damping * v + limits)
+            expected = (q, v, qdot, a, s, motor, contact, tau)
+            unpacked = StageInputs.apply(kernels, x)
+            actual = StageLoads.apply(kernels, initial, *unpacked[:2], force, unpacked[5], limits, u)
+            outputs = (*unpacked, actual)
+            seeds = [random(t.shape) for t in expected]
+            want = torch.autograd.grad(expected, inputs, seeds, materialize_grads=True)
+            got = torch.autograd.grad(outputs, inputs, seeds)
+            for value, target in zip((*outputs, *got), (*expected, *want)):
+                torch.testing.assert_close(value, target, atol=2e-5, rtol=2e-5)

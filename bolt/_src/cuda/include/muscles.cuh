@@ -391,6 +391,7 @@ __device__ inline ContractionOut contraction(const MuscleParams& mm, float path_
     }
     float fse = mm.ignore_tendon_compliance ? fmAT / mm.max_isometric_force : ftl;
 
+    o.li.fiber_state_clamped = clamped;
     o.li.fiber_length = fiber_length;
     o.li.pennation_angle = pennation_angle;
     o.li.cos_pennation_angle = cos_pa;

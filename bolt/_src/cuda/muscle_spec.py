@@ -352,6 +352,16 @@ def _point_path_tables(spec: MuscleSpec) -> list[str]:
     ]
 
 
+def function_tables(s: MuscleSpec) -> list[str]:
+    lines = []
+    for g, (dim, _, ids) in enumerate(s.groups):
+        rows = [list(ids)] + [[s.qpos_adr[mid][i] for mid in ids] for i in range(dim)] + \
+               [[s.entry_pos[mid][i] for mid in ids] for i in range(dim)]
+        lines.append(_arr("int", f"FN{g}", [x for r in rows for x in r]))
+        lines.append(_arr("float", f"FNC{g}", s.coeffs[g]))
+    return lines
+
+
 def generate_source(spec: MuscleSpec) -> str:
     """ The model's muscle tables and device code (the entry points are pipeline.py's) """
     s = spec
@@ -369,11 +379,7 @@ def generate_source(spec: MuscleSpec) -> str:
         _arr("int", "ORDER", s.order),
     ]
     lines += _point_path_tables(s)
-    for g, (dim, _, ids) in enumerate(s.groups):
-        rows = [list(ids)] + [[s.qpos_adr[mid][i] for mid in ids] for i in range(dim)] + \
-               [[s.entry_pos[mid][i] for mid in ids] for i in range(dim)]
-        lines.append(_arr("int", f"FN{g}", [x for r in rows for x in r]))
-        lines.append(_arr("float", f"FNC{g}", s.coeffs[g]))
+    lines += function_tables(s)
     lines += ["}  // namespace mmodel", "#include \"muscle_kernel.cuh\"", "namespace bolt {"]
     lines += [poly_evaluator(dim, order) for dim, order in pairs]
     lines += ["}  // namespace bolt", _fn_paths(s)]

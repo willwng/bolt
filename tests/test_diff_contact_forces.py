@@ -162,3 +162,99 @@ def test_implicit_friction_matrix(contacts, at_rest):
             dq, dv = (h * direction, 0.) if arg is x else (0., h * direction)
             fd = (loss(x + dq, v + dv) - loss(x - dq, v - dv)) / (2 * h)
             torch.testing.assert_close(grad.norm(), fd, rtol=.0002, atol=1.e-5)
+
+
+@pytest.mark.parametrize("implicit", [False, True])
+def test_pair_kernel(contacts, implicit):
+    model, _, inputs = contacts
+    poses, velocities, state = [x.detach().clone() for x in inputs]
+    # Keep ground contact in the first two worlds. Pack bodies together in
+    # the last world to exercise the closest-feature branches above the floor.
+    generator = torch.Generator(device=poses.device).manual_seed(82)
+    bodies = poses[-1, 1:]
+    bodies.normal_(generator=generator)
+    bodies[:, :3] *= .045
+    bodies[:, 1] += 1.
+    bodies[:, 3:] = torch.nn.functional.normalize(bodies[:, 3:], dim=-1)
+    for arg in (poses, velocities, state):
+        arg.requires_grad_()
+    reference = ContactForces(model)
+    fused = ContactForces(replace(model, opt=replace(model.opt, fused=True)))
+    x = (poses, velocities, state)
+    expected = reference.evaluate(*x, implicit)
+    actual = fused.evaluate(*x, implicit)
+    for a, b in zip(actual, expected):
+        if b is not None:
+            torch.testing.assert_close(a, b, rtol=.001, atol=1.e-4 * b.abs().max().item())
+    seeds = [torch.randn(y.shape, device=y.device, generator=generator) for y in expected if y is not None]
+
+    def grads(outputs):
+        return torch.autograd.grad([y for y in outputs if y is not None], x, seeds)
+
+    for a, b in zip(grads(actual), grads(expected)):
+        torch.testing.assert_close(a, b, rtol=.001, atol=1.e-4 * b.abs().max().item())
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA required for native contact adjoint")
+@pytest.mark.parametrize("implicit", [False, True])
+def test_native_pair_adjoint(contacts, implicit):
+    """Isolate each geometry branch and compare directly with Warp's generated VJP."""
+    from bolt._src.contact.diff_hunt_crossley import PairForces
+
+    model, _, (poses, velocities, _) = contacts
+    device = model.geom_type.device
+    plane, sphere, capsule = GeomType.PLANE, GeomType.SPHERE, GeomType.CAPSULE
+    pairs = [(plane, sphere), (plane, capsule), (sphere, sphere), (sphere, capsule), (capsule, capsule)]
+    # A separate body pair for each feature keeps their derivatives independent.
+    types = [int(t) for pair in pairs for t in pair]
+    size = [(0.1, .2 if t == capsule else 0., 0.) for t in types]
+    local = [(0., 0., 0., 0., 0., 0., 1.)] * len(types)
+    ids = [(i, i + 1) for i in range(0, len(types), 2)]
+    m = replace(model, opt=replace(model.opt, fused=True), nstlcontact=0,
+                geom_priority=wp.zeros(len(types), dtype=int, device=device),
+                geom_stiffness=wp.full(len(types), 10000., dtype=float, device=device),
+                geom_dissipation=wp.full(len(types), .8, dtype=float, device=device),
+                geom_transition_velocity=wp.full(len(types), .2, dtype=float, device=device),
+                geom_friction=wp.array([(.8, .5, .01)] * len(types), dtype=wp.vec3, device=device),
+                geom_type=wp.array(types, dtype=int, device=device),
+                geom_size=wp.array(size, dtype=wp.vec3, device=device),
+                geom_bodyid=wp.array(list(range(len(types))), dtype=int, device=device),
+                geom_X_loc=wp.array(local, dtype=wp.transform, device=device),
+                nxn_geom_pair_filtered=wp.array(ids, dtype=wp.vec2i, device=device))
+    params, kernels = ContactForces(m).hc.packed
+    assert kernels is not None
+    x = torch.zeros_like(poses)
+    x[..., 6] = 1.
+    x[:, 1:4:2, 1] = .08
+    x[:, 5:10:2, 0] = .15
+    x[:, 9, 2] = .05  # parallel capsules, two active endpoints
+    x[1, 7, 2] = .25  # sphere closest to a capsule endpoint
+    x[1:, 9, 3] = .6
+    x[1:, 9, 6] = .8  # crossing axes
+    x[2, 9, 2] = .27  # first station clamped
+    v = torch.zeros_like(velocities)
+    transition = wp.to_torch(params[6])[:, 2]
+    # Zero slip, then below and above the transition speed.
+    for w, scale in ((1, .4), (2, 2.)):
+        v[w, 1:4:2, 3] = scale * transition[:2]
+        v[w, 5:10:2, 4] = scale * transition[2:]
+    x.requires_grad_()
+    v.requires_grad_()
+    generator = torch.Generator(device=x.device).manual_seed(347)
+    seeds = [torch.randn(v.shape, device=x.device, generator=generator)]
+    if implicit:
+        seeds.append(torch.randn((*v.shape, 6), device=x.device, generator=generator))
+
+    def pullback(native):
+        outputs = PairForces.apply((params, native), x, v, implicit)
+        assert (outputs[0][:, :len(types)].norm(dim=-1) > 0).all()
+        # Equal axes of length .2 used to produce a spurious nonzero
+        # determinant with FMA. Check both endpoint reactions at zero slip.
+        distance = (.15**2 + .05**2)**.5
+        hertz = wp.to_torch(params[6])[-1, 0]
+        reaction = hertz * (.05**1.5 + (.2 - distance)**1.5 * .15 / distance)
+        torch.testing.assert_close(-outputs[0][0, 8, 3], reaction)
+        return torch.autograd.grad(outputs[:len(seeds)], (x, v), seeds)
+
+    for got, ref in zip(pullback(kernels), pullback(None)):
+        torch.testing.assert_close(got, ref, rtol=.001, atol=2.e-5 * ref.abs().max().item())
