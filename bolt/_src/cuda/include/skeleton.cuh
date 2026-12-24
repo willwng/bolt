@@ -1,20 +1,4 @@
-// The fused skeleton kernels: for the kinematics one warp per world, lane l owns bodies l, l + 32, ... (its slots
-// k < NSLOT: one up to 32 bodies); for the dynamics DYN_WPW worlds per warp (dyn_world). The tree is swept one level at
-// a time (a lane's bodies of the level in order) with a __syncwarp() between levels and the values other lanes read
-// (parent and child poses, velocities, inertias) in the world's shared memory. Every Data field the replaced Warp
-// kernels write is written, with the same values,
-// except the articulated-body intermediates nothing else reads (body_P, body_PPlus, body_eps, body_zPlus), and the
-// outputs only the observations read, which only the OBSERVE variants write (kin_kernel<true>, dyn_world<true>).
-//
-// Include after the generated model header, which defines namespace model: the sizes (NB, NQ, NV, NLEV, NFN, NCST,
-// NSCR, WPB, NSLOT; the dynamics' DYN_WPW, DYN_WARPS, NDI), the level offsets LEV_OFF, LEV_BEGIN into the bodies
-// listed level by level LEV_BODY (LEV_IDENTITY: the bodies are numbered so, and LEV_BODY is unused; a scene's bodies
-// are numbered object by object) and the widest level's bodies LEV_MAXW, and the per-body tables LEVEL, PARENT, TYPE, QADR,
-// DADR, NDOF, CST, FREE_ON_GROUND, DYN_BODY (DynBody), children lists (ABA: the Model's body_children, CHILD_I their
-// indices in their level; SUB: by parent id, including the roots under ground), the function counts, the set of
-// mobilizer types MOB_TYPES, and the coordinate couplers' (NCPL, their functions the last NCPL) coordinates' and dofs'
-// addresses CPL_INDEP_Q, CPL_INDEP_D, CPL_DEP_Q, CPL_DEP_D, and the number of moving path point functions the substeps
-// write (NMOVFN, before the couplers').
+// The fused skeleton (articulated body kinematics and dynamics) kernels
 #pragma once
 
 #include <type_traits>

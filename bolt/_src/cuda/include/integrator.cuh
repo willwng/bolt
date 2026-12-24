@@ -1,20 +1,4 @@
-// The fused adaptive Euler integrator: an attempt's bookkeeping as two kernels around the fused stages' fwd, one warp
-// per world. pre: the target time, saving y0, the full step to y1, the half step from y0; [fwd(0.5)]; post: the second
-// half step, the error, the step size, restore on rejection; [fwd]. With implicit damping, pre is split in three around
-// the dynamics of the full and the half step (attempt_pre's parts). pre and post end with the actuators' activation
-// dynamics of the state they leave (actuators._compute_activation_dot), so the attempt's fwd skips that kernel.
-// A world reaching the step's end is done from the next attempt on (its fwd still realizes the final state):
-// attempt_pre, or step_done after the last attempt, finishes it.
-// Mirrors integrate/euler_adaptive.py (attempt_adaptive_step), integrate/common.py (advance) and
-// integrate/adaptive_common.py (target time, error scales and norms, step size controller, restore, done). The
-// stateful contacts' states are saved and restored with the rest, but are not in the error norm. With
-// imodel::LINEARLY_IMPLICIT_FIBERS, the stiff fibers take the linearly implicit update of
-// common._next_muscle_state_linearly_implicit, from the J and sdot_t the muscle kernel computed with sdot (FiberStep).
-//
-// Each lane keeps its share of the world's state in registers (LaneState): an attempt kernel reads the state, the
-// derivatives and the save slots once, and writes each of its results once.
-//
-// Include after the skeleton (model), muscle (mmodel) and force (fmodel) generated sources.
+// The fused adaptive Euler integrator
 #pragma once
 
 #include "force_kernel.cuh"

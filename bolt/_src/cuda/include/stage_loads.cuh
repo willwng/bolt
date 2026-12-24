@@ -1,5 +1,4 @@
 // Contiguous inputs and generalized forces for a packed adaptive Euler stage.
-// KIND and QADR use the same rotation ownership as euler_adjoint.cuh.
 #pragma once
 #include "euler_adjoint.cuh"
 

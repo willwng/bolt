@@ -1,17 +1,5 @@
 // The fused muscle kernel uses WPB warps per block. Small batches of function paths can use the entire block
-// for one world during integration. Otherwise each warp owns a world. The block's lanes run over the function-path
-// muscles of its worlds (paths, moment arms), then each warp's lanes over its world's point paths (point_paths.cuh),
-// then over its muscles (activation, contraction), then over its point paths' sites and bodies (body forces) and over
-// its coordinates (generalized muscle forces), summed in fixed orders instead of with atomics. The world's
-// coordinates and the path results stay in shared memory. Mirrors function_path.muscle_fn_path,
-// point_path.muscle_point_path, activation.activation_dynamics, contraction.contraction_dynamics,
-// function_path.apply_muscle_force_fn and point_path.apply_muscle_force_pt, and with OBS the point paths' moment arms
-// of post.compute_muscle_moments. With DYN, also what the adaptive Euler attempts read of the fiber states' derivatives
-// beyond their values (FiberStep), for the integrator options that need it.
-//
-// Include after the generated model header (namespace mmodel: NM, NQ, WPB, NFNE, ACTIVATION_DGF, the coordinate-sorted
-// force entries QF_ADR / QF_MUSCLE, the contraction order ORDER and the point path tables) and the integrator options
-// (namespace imodel, pipeline.py). The generated source then defines fn_paths().
+// for one world during integration. Otherwise each warp owns a world.
 #pragma once
 
 #include <type_traits>

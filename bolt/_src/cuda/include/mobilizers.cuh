@@ -1,11 +1,4 @@
-// Mobilizer kinematics of one body, mirroring bolt/_src/kinematics/mobilizers.py (calcX_FM,
-// calc_across_joint_velocity_jacobian, calc_across_joint_velocity_jacobian_dot, multiply_by_N), and the custom-joint
-// functions of bolt/_src/kinematics/custom_joints.py.
-// Every type but the 5-dof custom joints (spec.check_supported rejects them). The functions take the model's set of
-// types (TYPES, see has_mob): a type it doesn't have isn't compiled in.
-// UNIVERSAL, GIMBAL, BEAM and ELLIPSOID keep a value of their coordinates in scratch slot 0 for the velocity stage
-// (mobilizers.calcX_FM's mob_scratch_out[0]); BEAM and ELLIPSOID read the Model's mob_extra_info (extra).
-// Per-dof loops run to 6 with a guard instead of to ndof, so the per-dof values stay in registers.
+// Mobilizer kinematics of one body
 #pragma once
 
 #include "spatial.cuh"

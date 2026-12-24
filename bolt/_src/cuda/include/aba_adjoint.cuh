@@ -1,6 +1,5 @@
 // Adjoint of one observed dynamics evaluation. The forward dynamics have already exported
-// the packed joint factors (G, DI), body accelerations and constraint multipliers. All scratch is private to this
-// launch. The general solve takes pre-zeroed outputs. Adaptive replay solves all worlds without couplers.
+// the packed joint factors (G, DI), body accelerations and constraint multipliers
 #pragma once
 
 #include "skeleton.cuh"

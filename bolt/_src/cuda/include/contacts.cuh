@@ -1,6 +1,4 @@
-// Primitive collisions and the Hunt-Crossley contact force, mirroring bolt/_src/contact/collision_primitive.py (the
-// pair wrappers, contact_params, geom_collision_pair), collision_primitive_core.py and hunt_crossley.py.
-// Pairs: plane-sphere, plane-capsule, sphere-sphere, sphere-capsule, capsule-capsule (force_spec.check_supported).
+// Primitive collisions and the Hunt-Crossley contact force
 #pragma once
 
 #include "spatial.cuh"

@@ -1,12 +1,4 @@
-// The fused muscle kernel's point paths (muscle_pt_group): their lengths and lengthening speeds, their forces on the
-// bodies and on the moving points' coordinates, and their moment arms. One warp per world, its lanes over the world's
-// paths, then over chunks of its bodies' sites and its bodies, with the bodies' poses and the sites' forces in the
-// world's shared memory, summed in fixed orders instead of with atomics. Mirrors point_path.py (_compute_path_kernel,
-// apply_muscle_force_to_bodies, _apply_unit_muscle_force_one_muscle_kernel, copy_ufrc_into_moment_arm), the sites'
-// kinematics of position._site_local_to_global and velocity._site_global_velocity, and post.compute_muscle_moments.
-//
-// Included by muscle_kernel.cuh, after MusArgs and MusShared. The generated model header's point path tables
-// (muscle_spec.PointPathSpec) are placeholders without point paths (NPT == 0), whose code is compiled out.
+// The fused muscle kernel's point paths
 #pragma once
 
 namespace bolt {

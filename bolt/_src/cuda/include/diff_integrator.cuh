@@ -1,5 +1,3 @@
-// Adaptive Euler for dbolt.Simulator. The stage graphs supply the same forces as
-// their pullbacks. Keep controller state, accepted batch indices and replay on device.
 namespace bolt {
 
 constexpr int DIFF_WIDTH = NQ + NV + 2 * NM + NA + 3 * NS;

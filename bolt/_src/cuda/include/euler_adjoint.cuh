@@ -1,5 +1,4 @@
 // One packed symplectic Euler update, and its pullback at fixed step size.
-// The layout is the same as the accepted-step tape in diff_integrator.py.
 #pragma once
 #include "muscles.cuh"
 

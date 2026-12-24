@@ -1,7 +1,4 @@
-// Muscle activation and contraction of one muscle, mirroring bolt/_src/muscle/activation.py, contraction.py
-// (_contraction_dynamics_fused_kernel, _set_state, fiber_state_jacobian_dgf), force_curves.py, pennation.py and
-// curves/dgf.py, with the operations in the same order (Python's x ** 2.0 is Warp's pow, so it is powf here too).
-// Contraction: ContractionType.DGF only (muscle_spec.check_supported).
+// Muscle activation and contraction of one muscle
 #pragma once
 
 #include "spatial.cuh"
