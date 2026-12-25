@@ -1,14 +1,4 @@
-// The fused force kernel: one warp per world. Collision of the model's candidate geom pairs and their Hunt-Crossley
-// forces (lanes over pairs, then summed per body in pair order instead of with atomics), the stateful contacts (lanes
-// over contacts, summed the same way), gravity, joint springs and dampers, coordinate limit forces, actuators, the
-// muscles' generalized forces in mobility space (N^T qfrc_muscle), the body / mobility force totals, and with implicit
-// friction damping the bodies' contact damping matrices (body_C_contact, for the dynamics). Mirrors
-// realize_forces (forces.py, hunt_crossley.py, stateful_contacts.py, limit_force.py, actuators.py) with
-// collision_driver.collision before it. The force parts (body_F_gravity, body_F_contact, the ufrc_ parts) are
-// observations, written only with OBS: the dynamics and the integrator read the totals and the state derivatives
-//
-// Include after the generated model header (namespace fmodel: sizes, geom and pair tables, the stateful contacts'
-// bodies and sites, the per-dof limit and actuator lists, the set of mobilizer types MOB_TYPES).
+// The fused force kernel: one warp per world
 #pragma once
 
 #include "contacts.cuh"

@@ -44,6 +44,8 @@ __all__ = [
     "IntegratorStateScratch",
     "IntegratorDotScratch",
     "Data",
+    "Adjoint",
+    "AdjointScratch",
 ]
 
 
@@ -1262,3 +1264,58 @@ class Data:
     # Stored state for adaptive time-stepper
     integrator_scratch: list[IntegratorStateScratch]
     integrator_dot_scratch: list[IntegratorDotScratch]  # for higher order integrators
+
+
+@dataclass
+class KinematicsScratch:
+    """Kinematics gradient outputs and optional Warp stage buffers bound to the original arrays."""
+
+    model: Model
+    data: Data
+    primals: dict[str, wp.array]
+    buffers: dict[str, wp.array]
+    stages: list[dict]
+    velocity_only: bool = False
+
+
+@dataclass
+class AdjointScratch:
+    """Temporary storage for the transpose solve and cached local reverse launches."""
+
+    kinematics: KinematicsScratch | None
+    zero_body: array("nworld", "nbody", wp.spatial_vector)
+    zero_u: array("nworld", "nv", float)
+    coupler_GY: array("nworld", "ncoupler", "ncoupler", float)
+    # Inward wrench buffers also serve as body_eps and body_zPlus in solve_udot.
+    W: array("nworld", "nbody", wp.spatial_vector)
+    T: array("nworld", "nbody", wp.spatial_vector)
+
+
+@dataclass
+class Adjoint:
+    """Per-world derivatives of one acceleration evaluation, bound to its Model and Data.
+
+    qacc holds the incoming loss gradient. backward overwrites the other arrays.
+    body_I is the full 6x6 inertia derivative before packing. Armature and damping
+    gradients retain the world axis so callers can choose the reduction.
+    """
+
+    model: Model
+    data: Data
+    scratch: AdjointScratch
+    qacc: array("nworld", "nv", float)
+    qpos: array("nworld", "nq", float)
+    qvel: array("nworld", "nv", float)
+    ufrc_total: array("nworld", "nv", float)
+    body_F: array("nworld", "nbody", wp.spatial_vector)
+    mob_H: array("nworld", "nv", wp.spatial_vector)
+    mob_phi: array("nworld", "nbody", wp.vec3)
+    mob_coriolis_acc: array("nworld", "nbody", wp.spatial_vector)
+    body_gyro_force: array("nworld", "nbody", wp.spatial_vector)
+    body_I: array("nworld", "nbody", wp.spatial_matrix)
+    body_Mk_G: array("nworld", "nbody", SpatialInertia)
+    body_C_contact: array("nworld", "nbody", wp.spatial_matrix)
+    dof_armature: array("nworld", "nv", float)
+    dof_damping: array("nworld", "nv", float)
+    cst_fn_output: array("nworld", "nfunctions", wp.vec3)
+    eta: array("nworld", "ncoupler", float)

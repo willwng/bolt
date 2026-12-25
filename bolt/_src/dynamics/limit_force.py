@@ -84,8 +84,6 @@ def _process_swing_twist_limits(
     worldid, limitid = wp.tid()
     if integration_done_in[worldid]:
         return
-    qpos = qpos_in[worldid]
-    qvel = qvel_in[worldid]
 
     stl = swing_twist_limits[limitid]
     stiffness = stl.stiffness
@@ -97,8 +95,9 @@ def _process_swing_twist_limits(
     swing2_range = stl.swing2_range
 
     # Obtain rotation, angular velocity
-    rot = wp.quat(qpos[qpos_adr + 0], qpos[qpos_adr + 1], qpos[qpos_adr + 2], qpos[qpos_adr + 3])
-    omega = wp.vec3(qvel[dof_adr + 0], qvel[dof_adr + 1], qvel[dof_adr + 2])
+    rot = wp.quat(qpos_in[worldid, qpos_adr], qpos_in[worldid, qpos_adr + 1],
+                  qpos_in[worldid, qpos_adr + 2], qpos_in[worldid, qpos_adr + 3])
+    omega = wp.vec3(qvel_in[worldid, dof_adr], qvel_in[worldid, dof_adr + 1], qvel_in[worldid, dof_adr + 2])
     if rot.w < 0.0:
         rot = -rot  # ensure shortest path
 
@@ -117,18 +116,18 @@ def _process_swing_twist_limits(
         violation_twist = twist_angle - twist_range[0]
 
     # Swing violation: based on elliptical limit in the plane
-    swing_axis_len = wp.sqrt(q_swing.x * q_swing.x + q_swing.z * q_swing.z)
+    # length has a finite reverse rule at zero swing.
+    swing_axis_len = wp.length(wp.vec2(q_swing.x, q_swing.z))
     swing_axis = wp.vec3(1.0, 0.0, 0.0)
     if swing_axis_len > BOLT_SIG_REAL:
-        swing_axis.x = q_swing.x / swing_axis_len
-        swing_axis.z = q_swing.z / swing_axis_len
+        swing_axis = wp.vec3(q_swing.x / swing_axis_len, 0.0, q_swing.z / swing_axis_len)
     nx = swing_axis.x
     nz = swing_axis.z
     swing_max_x = wp.where(nx < 0.0, swing1_range[0], swing1_range[1])
     swing_max_z = wp.where(nz < 0.0, swing2_range[0], swing2_range[1])
     # Elliptical boundary
     dynamic_swing_max = 0.0
-    denominator = wp.sqrt((swing_max_z * nx) * (swing_max_z * nx) + (swing_max_x * nz) * (swing_max_x * nz))
+    denominator = wp.length(wp.vec2(swing_max_z * nx, swing_max_x * nz))
     if denominator > BOLT_SIG_REAL:
         dynamic_swing_max = (swing_max_x * swing_max_z) / denominator
     violation_swing = wp.where(swing_angle > dynamic_swing_max, swing_angle - dynamic_swing_max, 0.0)
@@ -154,9 +153,9 @@ def _process_swing_twist_limits(
 
     tau_corrective = twist_corrective + swing_corrective
     if wp.length(tau_corrective) > BOLT_MINVAL:
-        wp.atomic_add(ufrc_limit_out[worldid], dof_adr + 0, tau_corrective.x)
-        wp.atomic_add(ufrc_limit_out[worldid], dof_adr + 1, tau_corrective.y)
-        wp.atomic_add(ufrc_limit_out[worldid], dof_adr + 2, tau_corrective.z)
+        wp.atomic_add(ufrc_limit_out, worldid, dof_adr + 0, tau_corrective.x)
+        wp.atomic_add(ufrc_limit_out, worldid, dof_adr + 1, tau_corrective.y)
+        wp.atomic_add(ufrc_limit_out, worldid, dof_adr + 2, tau_corrective.z)
     return
 
 

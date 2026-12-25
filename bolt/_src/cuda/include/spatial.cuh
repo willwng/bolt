@@ -1,6 +1,4 @@
-// Spatial algebra of the fused skeleton kernels, on Warp's native types (wp::vec3, wp::quat, wp::transform, ...)
-// so the arithmetic is the one the Warp kernels use. Mirrors bolt/_src/math.py: same conventions (spatial vectors are
-// (angular, linear), ArticulatedInertia is [[J, F], [F^T, M]]) and the same order of operations.
+// Spatial algebra helpers
 #pragma once
 
 #include "builtin.h"

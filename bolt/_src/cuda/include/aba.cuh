@@ -1,7 +1,4 @@
-// The articulated-body algorithm of one body, mirroring bolt/_src/dynamics/inertia.py (_articulated_inertia_body) and
-// bolt/_src/dynamics/acceleration.py (_udot_inward_body, _udot_outward_body). Templated on the joint's dof count, so
-// H, PH, D, G, DI are ND-column matrices instead of zero-padded 6x6 ones; the sums run over the same terms in the same
-// order (the padded entries only ever add exact zeros).
+// Articulated-body algorithm of one body
 #pragma once
 
 #include "spatial.cuh"

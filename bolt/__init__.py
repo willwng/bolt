@@ -4,6 +4,9 @@ from ._src.pipeline.step import increment_next_time as increment_next_time
 from ._src.pipeline.step import step as step
 from ._src.pipeline.step import rollout as rollout
 from ._src.pipeline.step import check_integration as check_integration
+from .loader.allocate_adjoint import allocate_adjoint as allocate_adjoint
+from ._src.pipeline.backward import backward as backward
+from ._src.pipeline.forward import fwd as forward  # noqa: F401
 from ._src.pipeline.forward import reset as reset
 from ._src.pipeline.forward import realize_position as fk
 from ._src.pipeline.post import compute_muscle_passive_forces as compute_muscle_passive_forces
