@@ -14,7 +14,7 @@ from ..muscle.diff_fiber import FiberCoefficients
 from ..pipeline.step import check_integration, increment_next_time
 from . import adaptive_common as adaptive
 
-_METHODS = (IntegratorType.EULER_ADAPTIVE, IntegratorType.RK_MERSON_ADAPTIVE)
+ADAPTIVE_METHODS = (IntegratorType.EULER_ADAPTIVE, IntegratorType.RK_MERSON_ADAPTIVE)
 
 
 class IntegratorState(NamedTuple):
@@ -67,7 +67,7 @@ class _Stage(NamedTuple):
 
 def _joint_loads(sim, state, control):
     """Generalized forces and muscle outputs, independent of contact kinematics."""
-    q, v, a, fiber, motor, _ = state
+    q, v, a, fiber, motor, _ = state.tensors
     if sim.model.nmuscle:
         tau, rate, length, speed = sim._muscle_stage(q, v, a, fiber)
     else:
@@ -183,7 +183,7 @@ def _advance(sim, method, state, control, h, *, trial=False):
 
 
 def _select(mask, new, old):
-    return type(old)(*(torch.where(mask.view(-1, *([1] * (x.ndim - 1))), x, y) for x, y in zip(new, old)))
+    return type(old)(*(torch.where(mask.view(-1, *([1] * (x.ndim - 1))), x, y) for x, y in zip(new.tensors, old.tensors)))
 
 
 class _Accepted(torch.autograd.Function):
@@ -193,7 +193,7 @@ class _Accepted(torch.autograd.Function):
     def forward(ctx, sim, method, h, result, control, *state):
         ctx.sim, ctx.method, ctx.state_type = sim, method, type(result)
         ctx.save_for_backward(h, control, *state)
-        return tuple(result)
+        return result.tensors
 
     @staticmethod
     @once_differentiable
@@ -204,7 +204,7 @@ class _Accepted(torch.autograd.Function):
             state = ctx.state_type(*values)
             result = _advance(ctx.sim, ctx.method, state, control, h)[0]
             outputs = _select(h > 0, result, state)
-            grads = torch.autograd.grad(outputs, (control, *values), seeds, allow_unused=True)
+            grads = torch.autograd.grad(outputs.tensors, (control, *values), seeds, allow_unused=True)
         return None, None, None, None, *grads
 
 
@@ -225,14 +225,22 @@ def _workspace(sim, state, control):
     return sim._integrator_data
 
 
-def integrate(sim, state, control, dt, integrator_state):
+def finish_interval(state, data, method, steps):
+    """Capture the clock for the next interval, optionally exporting a replay schedule."""
+    history = IntegratorState.snapshot(data)
+    state = state._replace(integrator_state=history)
+    if steps is None:
+        return state
+    return state, Schedule(method, steps, wp.to_torch(data.steps_attempted).clone(), history)
+
+
+def integrate(sim, state, control, dt, record_schedule):
     """Run detached trials and differentiate only the accepted steps."""
     if not math.isfinite(dt) or dt <= 0:
         raise ValueError("dt must be finite and positive")
     m = sim.model
     method = m.opt.integrator
-    if method not in _METHODS:
-        raise ValueError("adaptive_step requires EULER_ADAPTIVE or RK_MERSON_ADAPTIVE")
+    integrator_state = state.integrator_state
     # Error scales use the realized motor state before the first trial.
     state = sim._realize_motors(state, control)
     d = _workspace(sim, state, control)
@@ -249,8 +257,8 @@ def integrate(sim, state, control, dt, integrator_state):
     increment_next_time(m, d, dt)
     adaptive.begin_step(d, False)
     if m.opt.fused:
-        return sim._cuda_adaptive.run(state, control)
-    steps = []
+        return sim._cuda_adaptive.run(state, control, record_schedule=record_schedule)
+    steps = [] if record_schedule else None
     euler = method == IntegratorType.EULER_ADAPTIVE
     while True:
         with torch.no_grad():
@@ -271,23 +279,24 @@ def integrate(sim, state, control, dt, integrator_state):
         # One host synchronization per trial, independent of the number of worlds.
         any_accepted, remaining = torch.stack((accepted.any().int(), wp.to_torch(d.nintegrating)[0])).tolist()
         if any_accepted:
-            steps.append(accepted_h)
-            state = type(state)(*_Accepted.apply(sim, method, accepted_h, result, control, *state))
+            if record_schedule:
+                steps.append(accepted_h)
+            state = type(state)(*_Accepted.apply(sim, method, accepted_h, result, control, *state.tensors))
         if not remaining:
             break
     check_integration(d)
-    history = IntegratorState.snapshot(d)
-    return state, Schedule(method, torch.stack(steps), wp.to_torch(d.steps_attempted).clone(), history)
+    return finish_interval(state, d, method, torch.stack(steps) if record_schedule else None)
 
 
 def replay(sim, state, control, schedule):
-    if schedule.method not in _METHODS or schedule.method != sim.model.opt.integrator or schedule.steps.ndim != 2:
+    if schedule.method not in ADAPTIVE_METHODS or schedule.method != sim.model.opt.integrator or schedule.steps.ndim != 2:
         raise ValueError("Schedule must match the integrator and batch size")
     sim._check(schedule.steps, "schedule steps", (len(schedule.steps), sim.shape[0]))
     if sim.model.opt.fused:
         _workspace(sim, state, control)
-        return sim._cuda_adaptive.run(state, control, schedule)[0]
-    for h in schedule.steps.detach():
-        result = _advance(sim, schedule.method, state, control, h)[0]
-        state = _select(h > 0, result, state)
-    return state
+        state = sim._cuda_adaptive.run(state, control, schedule)
+    else:
+        for h in schedule.steps.detach():
+            result = _advance(sim, schedule.method, state, control, h)[0]
+            state = _select(h > 0, result, state)
+    return state._replace(integrator_state=schedule.integrator_state)

@@ -58,7 +58,7 @@ def test_mixed_rollout(tmp_path, contacts):
     final = evaluate(initial, excitation)
     bolt.rollout(m, d, DT, 5)
     reference = sim.state(d)
-    for name, actual, expected in zip(initial._fields, final, reference):
+    for name, actual, expected in zip(initial._fields, final.tensors, reference.tensors):
         torch.testing.assert_close(actual, expected, atol=.0001, rtol=.001, msg=lambda s, name=name: name + s)
 
     # Hold the action across substeps and perturb only elastic muscles.
@@ -193,14 +193,12 @@ def test_fused_mixed_feedback(adaptive, implicit, contacts):
         q0 = state.q
         assert sim.limit_torques(q0, state.v).abs().max() > 0
         logits = state.q.new_full((d.nworld, sim.control_width), -1., requires_grad=True)
-        integrator_state = None
+        # The fused pipeline requires adaptive Euler. Also compare its dynamics
+        # kernels in isolation using identical fixed substeps on both backends.
+        step = sim.step if adaptive else sim._step_fixed
         for _ in range(2 if adaptive else 5):
             excitation = torch.sigmoid(logits + state.v[:, 3:4])
-            if adaptive:
-                state, schedule = sim.adaptive_step(state, excitation, DT, integrator_state=integrator_state)
-                integrator_state = schedule.integrator_state
-            else:
-                state = sim.step(state, excitation, DT)
+            state = step(state, excitation, DT)
         grads = torch.autograd.grad(state.v[:, :12].square().sum(), (logits, q0))
         return state.v, state.fiber, state.motor, grads[0][:, m.nmuscle:], *grads
 
@@ -250,7 +248,7 @@ def test_adaptive_muscle(tmp_path, method, extrapolate):
     sim = dbolt.Simulator(m, d.nworld)
     state = sim.state(d)
     control = wp.to_torch(d.m_excitations).clone().requires_grad_()
-    result, schedule = sim.adaptive_step(state, control, .0002)
+    result, schedule = sim.step(state, control, .0002, record_schedule=True)
     if method == bolt.IntegratorType.RK_MERSON_ADAPTIVE:
         steps = _native_merson_steps(m, d, .0002)
         torch.testing.assert_close(schedule.attempts, wp.to_torch(d.steps_attempted))
@@ -262,17 +260,17 @@ def test_adaptive_muscle(tmp_path, method, extrapolate):
         with torch.no_grad():
             matched = sim.replay(state, control, schedule._replace(steps=steps))
         torch.testing.assert_close(matched.contact, sim.state(d).contact, atol=.0001, rtol=.001)
-        actual, expected = result, sim.state(d)
-        torch.testing.assert_close(actual.contact[..., 1:], expected.contact[..., 1:], atol=.0001, rtol=.001)
-        actual, expected = actual[:-1], expected[:-1]
+        reference = sim.state(d)
+        torch.testing.assert_close(result.contact[..., 1:], reference.contact[..., 1:], atol=.0001, rtol=.001)
+        actual, expected = result.tensors[:-1], reference.tensors[:-1]
     else:
         bolt.rollout(m, d, .0002, 1)
         bolt.check_integration(d)
-        actual, expected = result, sim.state(d)
+        actual, expected = result.tensors, sim.state(d).tensors
     for x, y in zip(actual, expected):
         torch.testing.assert_close(x, y, atol=.0001, rtol=.001)
-    final, second = sim.adaptive_step(result, control, .0002, integrator_state=schedule.integrator_state)
-    torch.testing.assert_close(second.integrator_state.time, torch.full_like(second.integrator_state.time, .0004))
+    final = sim.step(result, control, .0002)
+    torch.testing.assert_close(final.integrator_state.time, torch.full_like(final.integrator_state.time, .0004))
     grad, = torch.autograd.grad(final.fiber.sum() + final.v.sum(), control)
     assert grad.isfinite().all() and grad.norm() > 0
 
@@ -281,7 +279,6 @@ def test_adaptive_muscle(tmp_path, method, extrapolate):
 def test_fused_adaptive_tape(tmp_path, monkeypatch):
     """Rejected trials leave no rows, completed worlds get identity steps, and chunks replay in order."""
     from bolt._src.cuda.diff_integrator import AdaptiveEuler
-    from bolt._src.integrate.diff_adaptive import IntegratorState
 
     lr = bolt.load_model(stateful_contact_model(str(tmp_path)), 3, bolt.IntegratorType.EULER_ADAPTIVE,
                          False, FN_PATH_FILE)
@@ -308,11 +305,11 @@ def test_fused_adaptive_tape(tmp_path, monkeypatch):
     monkeypatch.setattr(sim.contacts.kinematics, "_evaluate", redundant_kinematics)
     monkeypatch.setattr(sim.skeleton, "_evaluate", redundant_solve)
     excitation = torch.full_like(initial.activation, .28, requires_grad=True)
-    history = IntegratorState.snapshot(d)
+    history = initial.integrator_state
     history.step_size.copy_(initial.q.new_tensor([.01, 1.e-5, 4.e-5]))
     with torch.inference_mode():
-        warmup, _ = sim.adaptive_step(initial, excitation, .0003, integrator_state=history)
-    out, schedule = sim.adaptive_step(initial, excitation, .0003, integrator_state=history)
+        warmup = sim.step(initial, excitation, .0003)
+    out, schedule = sim.step(initial, excitation, .0003, record_schedule=True)
     torch.testing.assert_close(out.v, warmup.v)
     assert len(schedule.steps) > 2
     assert (schedule.steps > 0).any(dim=1).all()
@@ -331,20 +328,21 @@ def test_fused_adaptive_tape(tmp_path, monkeypatch):
 
     ref_grads = gradients(expected)
     for actual in (out, replay):
-        for x, y in zip(actual, expected):
+        for x, y in zip(actual.tensors, expected.tensors):
             torch.testing.assert_close(x, y, atol=2.e-4, rtol=.001)
         for x, y in zip(gradients(actual), ref_grads):
             torch.testing.assert_close(x, y, atol=2.e-4 * y.abs().max().item(), rtol=.001)
 
     with pytest.raises(RuntimeError, match="Adaptive integration failed"):
-        sim.adaptive_step(initial, excitation, .0003, integrator_state=history._replace(step_size=-history.step_size))
+        bad = history._replace(step_size=-history.step_size)
+        sim.step(initial._replace(integrator_state=bad), excitation, .0003)
     with torch.no_grad():
-        recovered, again = sim.adaptive_step(initial, excitation, .0003, integrator_state=history)
+        recovered, again = sim.step(initial, excitation, .0003, record_schedule=True)
         torch.testing.assert_close(recovered.v, out.v)
         torch.testing.assert_close(again.steps, schedule.steps)
     sim.model.opt.accuracy *= .5
     with pytest.raises(ValueError, match="options changed"):
-        sim.adaptive_step(initial, excitation, .0003)
+        sim.step(initial, excitation, .0003)
 
 
 @pytest.mark.parametrize("method", [bolt.IntegratorType.EULER_FIXED, bolt.IntegratorType.EULER_ADAPTIVE,
@@ -370,11 +368,11 @@ def test_motor_rollout(method):
     if fixed:
         out = sim.step(sim.step(initial, control, DT), control, DT)
     else:
-        out, schedule = sim.adaptive_step(initial, control, 2 * DT)
+        out, schedule = sim.step(initial, control, 2 * DT, record_schedule=True)
     bolt.rollout(m, d, DT if fixed else 2 * DT, 2 if fixed else 1)
     bolt.check_integration(d)
     assert wp.to_torch(d.body_C_contact).abs().max() > 0
-    for got, expected in zip(out, sim.state(d)):
+    for got, expected in zip(out.tensors, sim.state(d).tensors):
         torch.testing.assert_close(got, expected, rtol=.002, atol=.0001)
     torch.testing.assert_close(sim.motor_torques(out.motor), wp.to_torch(d.ufrc_actuator), rtol=.0002, atol=.0001)
 
@@ -496,7 +494,7 @@ def test_packed_euler_update(tmp_path, implicit, activation):
     for t in inputs:
         t.requires_grad_()
     x, u, acc, rate, length, speed, update = inputs
-    parts = x.split([t.flatten(1).shape[1] for t in initial], dim=1)
+    parts = x.split([t.flatten(1).shape[1] for t in initial.tensors], dim=1)
     state = sim._realize_motors(dbolt.State(*parts[:-1], parts[-1].reshape_as(initial.contact)), u)
     with sim.skeleton._context():
         adot = sim._activation_rate(state.activation, u[:, :sim.primary_width])
@@ -552,9 +550,9 @@ def test_packed_stage_loads(tmp_path, muscles):
     with sim.skeleton._context():
         kernels = prepare(sim)
         for initial in (True, False):
-            fields = x.split([t.flatten(1).shape[1] for t in state], dim=1)
+            fields = x.split([t.flatten(1).shape[1] for t in state.tensors], dim=1)
             ref = dbolt.State(*fields[:-1], fields[-1].reshape_as(state.contact))
-            q, v, a, s, motor, contact = ref
+            q, v, a, s, motor, contact = ref.tensors
             qdot = sim.skeleton._map_speed(q, v) if muscles else q[:, :0]
             active = sim.skeleton._map_speed(q, force, transpose=True) if muscles else u[:, :sim.primary_width]
             realized = sim._realize_motors(ref, u).motor if initial else motor

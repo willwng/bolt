@@ -11,6 +11,7 @@ from torch.utils.checkpoint import checkpoint
 
 from ._src.dynamics.adjoint import backward_dynamics
 from ._src.dynamics.diff_limits import limit_torques
+from ._src.integrate import diff_adaptive
 from ._src.kinematics.adjoint import backward_kinematics
 from ._src.pipeline import forward
 from ._src.torch_util import torch_scope
@@ -379,7 +380,7 @@ class ContactDynamics:
 
 
 class State(NamedTuple):
-    """Batched position, speed, activation, normalized fiber length, motor activation and friction history"""
+    """Batched physical state and detached adaptive integration history."""
 
     q: torch.Tensor
     v: torch.Tensor
@@ -387,6 +388,12 @@ class State(NamedTuple):
     fiber: torch.Tensor
     motor: torch.Tensor
     contact: torch.Tensor
+    integrator_state: diff_adaptive.IntegratorState | None = None
+
+    @property
+    def tensors(self):
+        """Physical tensors in the order used by the adjoints."""
+        return self[:-1]
 
 
 class Simulator(_Rollout):
@@ -462,26 +469,11 @@ class Simulator(_Rollout):
     def _clamp_motor(self, motor):
         return torch.clamp(motor, self._motor_min, self._motor_max) if self.model.nactuator else motor
 
-    def adaptive_step(self, state, control, dt, *, integrator_state=None):
-        """Return (state, schedule) for an adaptive interval with constant control.
-
-        Pass schedule.integrator_state between intervals to preserve each world's clock
-        and step-size history. Omit it at the start of a new episode.
-        The integrator state and the realized schedule are detached from autograd.
-        """
-        from ._src.integrate.diff_adaptive import integrate
-
-        self._check_state(state)
-        with self.skeleton._context():
-            return integrate(self, state, self._control(control), dt, integrator_state)
-
     def replay(self, state, control, schedule):
         """Integrate on a recorded schedule without error estimation or rejected trials."""
-        from ._src.integrate.diff_adaptive import replay
-
         self._check_state(state)
         with self.skeleton._context():
-            return replay(self, state, self._control(control), schedule)
+            return diff_adaptive.replay(self, state, self._control(control), schedule)
 
     def state(self, data):
         """Copy a realized Bolt state into independent Torch tensors, including friction anchors."""
@@ -498,24 +490,42 @@ class Simulator(_Rollout):
                     return torch.empty(shape, device=self.skeleton.torch_device, dtype=torch.float32)
                 return wp.to_torch(array).detach().clone()
 
-            return State(
-                *(snapshot(x) for x in (data.qpos, data.qvel, data.m_act, data.m_state, data.a_act, data.stl_contact_state)))
+            fields = (data.qpos, data.qvel, data.m_act, data.m_state, data.a_act, data.stl_contact_state)
+            history = None
+            if self.model.opt.integrator in diff_adaptive.ADAPTIVE_METHODS:
+                history = diff_adaptive.IntegratorState.snapshot(data)
+            return State(*(snapshot(x) for x in fields), integrator_state=history)
 
     def muscle_dynamics(self, state):
         """Return muscle generalized force and normalized fiber length rate."""
         if not self.model.nmuscle:
             raise ValueError("model has no muscles")
-        q, v, a, fiber, _, _ = state
+        q, v, a, fiber, _, _ = state.tensors
         self._check(fiber, "fiber", self.shape)
         return self._muscle_stage(q, v, a, fiber)[:2]
 
-    def step(self, state, excitation, dt):
-        """Advance one step. Append motor excitations after muscle excitations or applied generalized forces."""
+    def step(self, state, excitation, dt, *, record_schedule=False):
+        """
+        Advance using the model's integrator and return the new State.
+        Adaptive steps carry the clock and step-size history in the returned state.
+        Set record_schedule=True to return (state, schedule) for step size replay
+        """
         self._check_state(state)
         control = self._control(excitation)
+        method = self.model.opt.integrator
+        if method in diff_adaptive.ADAPTIVE_METHODS:
+            with self.skeleton._context():
+                return diff_adaptive.integrate(self, state, control, dt, record_schedule)
+        if method != IntegratorType.EULER_FIXED:
+            raise ValueError(f"Unsupported differentiable integrator: {method}")
+        if record_schedule:
+            raise ValueError("Schedule recording requires an adaptive integrator")
+        return self._step_fixed(state, control, dt)
+
+    def _step_fixed(self, state, control, dt):
         excitation = control[:, :self.primary_width]
         state = self._realize_motors(state, control)
-        q, v, activation, fiber, motor, contact = state
+        q, v, activation, fiber, motor, contact = state.tensors
         if self.model.nmuscle:
             next_a = self.activation_step(activation, excitation, dt)
             tau, rate = self.muscle_dynamics(state)

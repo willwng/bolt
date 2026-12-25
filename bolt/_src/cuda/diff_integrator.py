@@ -1,6 +1,7 @@
 """Device-controlled accepted-step recording and replay for fused adaptive Euler."""
 
 import ctypes
+import gc
 from copy import copy
 
 import torch
@@ -8,7 +9,7 @@ import warp as wp
 from torch.autograd.function import once_differentiable
 
 from ..integrate import adaptive_common
-from ..integrate.diff_adaptive import IntegratorState, Schedule
+from ..integrate.diff_adaptive import finish_interval
 from ..kinematics.adjoint import allocate_kinematics_scratch, backward_kinematics
 from ..pipeline.step import check_integration
 from . import args, euler_adjoint, pipeline
@@ -17,7 +18,7 @@ from .muscle_adjoint import MuscleStage
 
 
 def _pack(state):
-    return torch.cat([x.flatten(1) for x in state], dim=1)
+    return torch.cat([x.flatten(1) for x in state.tensors], dim=1)
 
 
 class _Loop:
@@ -157,7 +158,7 @@ class AdaptiveEuler:
         self.sim, self.data = sim, d
         self.n = d.nworld
         self.state_type = type(state)
-        self.widths = [x.flatten(1).shape[1] for x in state]
+        self.widths = [x.flatten(1).shape[1] for x in state.tensors]
         self.x = control.new_empty((self.n, sum(self.widths)))
         self.u = torch.empty_like(control, memory_format=torch.contiguous_format)
         self.h = self.x.new_empty(self.n)
@@ -267,7 +268,16 @@ class AdaptiveEuler:
                 else:
                     self._step(self.x, self.u)
                 body = self._trial if mode == "record" else lambda: self._replay(mode == "reverse")
-                self.loops[mode] = _Loop(stream, self.condition, body)
+                # Collecting an older simulator can unload its CUDA modules,
+                # which invalidates an active capture. Defer cyclic GC until
+                # the graph is built, preserving the caller's GC setting.
+                enabled = gc.isenabled()
+                gc.disable()
+                try:
+                    self.loops[mode] = _Loop(stream, self.condition, body)
+                finally:
+                    if enabled:
+                        gc.enable()
             current.wait_stream(stream)
         wp.capture_launch(self.loops[mode].graph)
 
@@ -287,7 +297,7 @@ class AdaptiveEuler:
             self._launch("reverse")
         return self.dx.clone(), self.du.clone()
 
-    def run(self, state, control, schedule=None):
+    def run(self, state, control, schedule=None, *, record_schedule=False):
         self._check_options()
         initial = _pack(state)
         save = torch.is_grad_enabled() and (initial.requires_grad or control.requires_grad)
@@ -305,14 +315,12 @@ class AdaptiveEuler:
                     _, rows, _, remaining, failed = self.cursor.tolist()
                     if failed:
                         check_integration(d)
-                    sizes.append(self.tape[:rows, :, -1].clone())
+                    if record_schedule:
+                        sizes.append(self.tape[:rows, :, -1].clone())
                     if save:
                         chunks.append(self.tape[:rows].clone())
                     if not remaining:
                         break
-                steps = torch.cat(sizes)
-                history = IntegratorState.snapshot(d)
-                schedule = Schedule(self.sim.model.opt.integrator, steps, wp.to_torch(d.steps_attempted).clone(), history)
             else:
                 for steps in schedule.steps.split(self.capacity):
                     self.tape[:len(steps), :, -1].copy_(steps)
@@ -323,4 +331,7 @@ class AdaptiveEuler:
             result = self.x.clone()
         if save:
             result = _Interval.apply(self, initial, control, result, *chunks)
-        return self.unpack(result), schedule
+        state = self.unpack(result)
+        if schedule is not None:
+            return state
+        return finish_interval(state, d, self.sim.model.opt.integrator, torch.cat(sizes) if record_schedule else None)

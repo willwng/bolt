@@ -213,6 +213,9 @@ def test_simulator_torque(arm):
     assert state.activation.shape == (d.nworld, 0)
     assert state.contact.shape == (d.nworld, 0, 3)
     tau = _inputs(m, d)[2].requires_grad_()
+    assert state.integrator_state is None
+    with pytest.raises(ValueError, match="adaptive integrator"):
+        sim.step(state, tau, .001, record_schedule=True)
     result = sim.step(state, tau, .001)
     q, v = sim.skeleton.step(state.q, state.v, tau, .001)
     torch.testing.assert_close(result.q, q)
@@ -232,7 +235,7 @@ def test_adaptive_torque(arm, method):
     v[0].zero_()
     state = sim.state(arm.data)._replace(q=q.requires_grad_(), v=v.requires_grad_())
     tau.requires_grad_()
-    result, schedule = sim.adaptive_step(state, tau, .015)
+    result, schedule = sim.step(state, tau, .015, record_schedule=True)
     torch.testing.assert_close(schedule.steps.sum(0), tau.new_full((4,), .015))
     assert not schedule.steps.requires_grad
     if method == bolt.IntegratorType.EULER_ADAPTIVE:
@@ -243,6 +246,13 @@ def test_adaptive_torque(arm, method):
         sim.replay(state._replace(motor=q), tau, schedule)
     replay = sim.replay(state, tau, schedule)
     torch.testing.assert_close(result.v, replay.v)
+    torch.testing.assert_close(result.integrator_state, replay.integrator_state)
+    # Branch from the same snapshot after reusing the workspace, with no exported schedule.
+    plain = sim.step(state, tau, .015)
+    torch.testing.assert_close(plain, result)
+    continued = sim.step(plain, tau, .015)
+    torch.testing.assert_close(continued.integrator_state.time, state.integrator_state.time + .030)
+    torch.testing.assert_close(plain.integrator_state.time, state.integrator_state.time + .015)
     grads = torch.autograd.grad(result.v.sum(), (q, v, tau))
     for x, y in zip(grads, torch.autograd.grad(replay.v.sum(), (q, v, tau))):
         torch.testing.assert_close(x, y)
@@ -272,7 +282,7 @@ def test_adaptive_failure(arm):
     q, v, tau = _inputs(arm.model, arm.data)
     state = sim.state(arm.data)._replace(q=q, v=v)
     with pytest.raises(RuntimeError, match="Adaptive integration failed"):
-        sim.adaptive_step(state, tau, .01)
+        sim.step(state, tau, .01)
 
 
 @pytest.mark.parametrize("adaptive", [False, True])
@@ -296,7 +306,7 @@ def test_active_joint_limit_rollout(arm, adaptive):
     force = sim.limit_torques(q, v)
     assert force[:, 1].abs().min() > 0
     if adaptive:
-        result, schedule = sim.adaptive_step(state, tau, .002)
+        result, schedule = sim.step(state, tau, .002, record_schedule=True)
     else:
         result = sim.step(state, tau, .002)
         _, expected = sim.skeleton.step(q, v, tau + force, .002)
