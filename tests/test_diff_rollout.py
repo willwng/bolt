@@ -248,7 +248,7 @@ def test_adaptive_muscle(tmp_path, method, extrapolate):
     sim = dbolt.Simulator(m, d.nworld)
     state = sim.state(d)
     control = wp.to_torch(d.m_excitations).clone().requires_grad_()
-    result, schedule = sim.step(state, control, .0002, record_schedule=True)
+    result, schedule = sim._record_schedule(state, control, .0002)
     if method == bolt.IntegratorType.RK_MERSON_ADAPTIVE:
         steps = _native_merson_steps(m, d, .0002)
         torch.testing.assert_close(schedule.attempts, wp.to_torch(d.steps_attempted))
@@ -258,7 +258,7 @@ def test_adaptive_muscle(tmp_path, method, extrapolate):
         # Check all other outputs independently, then compare the full contact
         # state (including sliding) at identical accepted step sizes.
         with torch.no_grad():
-            matched = sim.replay(state, control, schedule._replace(steps=steps))
+            matched = sim._replay(state, control, schedule._replace(steps=steps))
         torch.testing.assert_close(matched.contact, sim.state(d).contact, atol=.0001, rtol=.001)
         reference = sim.state(d)
         torch.testing.assert_close(result.contact[..., 1:], reference.contact[..., 1:], atol=.0001, rtol=.001)
@@ -309,18 +309,19 @@ def test_fused_adaptive_tape(tmp_path, monkeypatch):
     history.step_size.copy_(initial.q.new_tensor([.01, 1.e-5, 4.e-5]))
     with torch.inference_mode():
         warmup = sim.step(initial, excitation, .0003)
-    out, schedule = sim.step(initial, excitation, .0003, record_schedule=True)
+    out, schedule = sim._record_schedule(initial, excitation, .0003)
     torch.testing.assert_close(out.v, warmup.v)
     assert len(schedule.steps) > 2
     assert (schedule.steps > 0).any(dim=1).all()
     assert (schedule.steps == 0).any()
     assert (schedule.attempts > (schedule.steps > 0).sum(0)).any()
     torch.testing.assert_close(schedule.steps.sum(0), history.step_size.new_full((3,), .0003))
-    torch.testing.assert_close(schedule.integrator_state.time, history.time + .0003)
+    torch.testing.assert_close(out.integrator_state.time, history.time + .0003)
 
     # Overwrite the runner before pulling back. Autograd owns the recorded chunks.
-    replay = sim.replay(initial, excitation, schedule)
-    expected = reference.replay(initial, excitation, schedule)
+    replay = sim._replay(initial, excitation, schedule)
+    expected = reference._replay(initial, excitation, schedule)
+    assert replay.integrator_state is expected.integrator_state is None
 
     def gradients(state):
         loss = state.v.square().mean() + state.fiber.mean() + state.contact.square().mean()
@@ -337,7 +338,7 @@ def test_fused_adaptive_tape(tmp_path, monkeypatch):
         bad = history._replace(step_size=-history.step_size)
         sim.step(initial._replace(integrator_state=bad), excitation, .0003)
     with torch.no_grad():
-        recovered, again = sim.step(initial, excitation, .0003, record_schedule=True)
+        recovered, again = sim._record_schedule(initial, excitation, .0003)
         torch.testing.assert_close(recovered.v, out.v)
         torch.testing.assert_close(again.steps, schedule.steps)
     sim.model.opt.accuracy *= .5
@@ -368,7 +369,7 @@ def test_motor_rollout(method):
     if fixed:
         out = sim.step(sim.step(initial, control, DT), control, DT)
     else:
-        out, schedule = sim.step(initial, control, 2 * DT, record_schedule=True)
+        out, schedule = sim._record_schedule(initial, control, 2 * DT)
     bolt.rollout(m, d, DT if fixed else 2 * DT, 2 if fixed else 1)
     bolt.check_integration(d)
     assert wp.to_torch(d.body_C_contact).abs().max() > 0
@@ -386,7 +387,7 @@ def test_motor_rollout(method):
             action = torch.cat((muscle, command + delta), 1)
             if fixed:
                 return loss(sim.step(sim.step(initial, action, DT), action, DT))
-            return loss(sim.replay(initial, action, schedule))
+            return loss(sim._replay(initial, action, schedule))
         fd = (evaluate(.02) - evaluate(-.02)) / .04
         torch.testing.assert_close(grad.sum(1), fd, rtol=.02, atol=.0002)
 

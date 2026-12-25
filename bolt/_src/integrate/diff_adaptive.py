@@ -31,11 +31,10 @@ class IntegratorState(NamedTuple):
         return cls(*(wp.to_torch(getattr(data, name)).clone() for name in cls._fields))
 
 
-class Schedule(NamedTuple):
+class _Schedule(NamedTuple):
     method: IntegratorType
     steps: torch.Tensor  # [accepted batches, worlds], zero means identity
     attempts: torch.Tensor
-    integrator_state: IntegratorState
 
 
 def _normalize(sim, q):
@@ -227,14 +226,13 @@ def _workspace(sim, state, control):
 
 def finish_interval(state, data, method, steps):
     """Capture the clock for the next interval, optionally exporting a replay schedule."""
-    history = IntegratorState.snapshot(data)
-    state = state._replace(integrator_state=history)
+    state = state._replace(integrator_state=IntegratorState.snapshot(data))
     if steps is None:
         return state
-    return state, Schedule(method, steps, wp.to_torch(data.steps_attempted).clone(), history)
+    return state, _Schedule(method, steps, wp.to_torch(data.steps_attempted).clone())
 
 
-def integrate(sim, state, control, dt, record_schedule):
+def integrate(sim, state, control, dt, *, record_schedule=False):
     """Run detached trials and differentiate only the accepted steps."""
     if not math.isfinite(dt) or dt <= 0:
         raise ValueError("dt must be finite and positive")
@@ -299,4 +297,4 @@ def replay(sim, state, control, schedule):
         for h in schedule.steps.detach():
             result = _advance(sim, schedule.method, state, control, h)[0]
             state = _select(h > 0, result, state)
-    return state._replace(integrator_state=schedule.integrator_state)
+    return state._replace(integrator_state=None)

@@ -215,7 +215,7 @@ def test_simulator_torque(arm):
     tau = _inputs(m, d)[2].requires_grad_()
     assert state.integrator_state is None
     with pytest.raises(ValueError, match="adaptive integrator"):
-        sim.step(state, tau, .001, record_schedule=True)
+        sim._record_schedule(state, tau, .001)
     result = sim.step(state, tau, .001)
     q, v = sim.skeleton.step(state.q, state.v, tau, .001)
     torch.testing.assert_close(result.q, q)
@@ -235,18 +235,19 @@ def test_adaptive_torque(arm, method):
     v[0].zero_()
     state = sim.state(arm.data)._replace(q=q.requires_grad_(), v=v.requires_grad_())
     tau.requires_grad_()
-    result, schedule = sim.step(state, tau, .015, record_schedule=True)
+    result, schedule = sim._record_schedule(state, tau, .015)
     torch.testing.assert_close(schedule.steps.sum(0), tau.new_full((4,), .015))
     assert not schedule.steps.requires_grad
     if method == bolt.IntegratorType.EULER_ADAPTIVE:
         assert (schedule.attempts > (schedule.steps > 0).sum(0)).any()
     with pytest.raises(ValueError, match="schedule steps"):
-        sim.replay(state, tau, schedule._replace(steps=schedule.steps.double()))
+        sim._replay(state, tau, schedule._replace(steps=schedule.steps.double()))
     with pytest.raises(ValueError, match="motor"):
-        sim.replay(state._replace(motor=q), tau, schedule)
-    replay = sim.replay(state, tau, schedule)
-    torch.testing.assert_close(result.v, replay.v)
-    torch.testing.assert_close(result.integrator_state, replay.integrator_state)
+        sim._replay(state._replace(motor=q), tau, schedule)
+    replay = sim._replay(state, tau, schedule)
+    torch.testing.assert_close(result.tensors, replay.tensors)
+    assert not hasattr(schedule, "integrator_state")
+    assert replay.integrator_state is None
     # Branch from the same snapshot after reusing the workspace, with no exported schedule.
     plain = sim.step(state, tau, .015)
     torch.testing.assert_close(plain, result)
@@ -258,7 +259,7 @@ def test_adaptive_torque(arm, method):
         torch.testing.assert_close(x, y)
     with torch.no_grad():
         delta = .003
-        fd = (sim.replay(state, tau + delta, schedule).v - sim.replay(state, tau - delta, schedule).v) / (2 * delta)
+        fd = (sim._replay(state, tau + delta, schedule).v - sim._replay(state, tau - delta, schedule).v) / (2 * delta)
         torch.testing.assert_close(fd.sum(1), grads[2].sum(1), atol=.003, rtol=.003)
 
 
@@ -306,14 +307,14 @@ def test_active_joint_limit_rollout(arm, adaptive):
     force = sim.limit_torques(q, v)
     assert force[:, 1].abs().min() > 0
     if adaptive:
-        result, schedule = sim.step(state, tau, .002, record_schedule=True)
+        result, schedule = sim._record_schedule(state, tau, .002)
     else:
         result = sim.step(state, tau, .002)
         _, expected = sim.skeleton.step(q, v, tau + force, .002)
         torch.testing.assert_close(result.v, expected)
 
     def evaluate(x):
-        return (sim.replay(x, tau, schedule) if adaptive else sim.step(x, tau, .002)).v[:, 1]
+        return (sim._replay(x, tau, schedule) if adaptive else sim.step(x, tau, .002)).v[:, 1]
 
     grads = torch.autograd.grad(result.v[:, 1].sum(), (q, v))
     with torch.no_grad():

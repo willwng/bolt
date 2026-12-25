@@ -469,12 +469,6 @@ class Simulator(_Rollout):
     def _clamp_motor(self, motor):
         return torch.clamp(motor, self._motor_min, self._motor_max) if self.model.nactuator else motor
 
-    def replay(self, state, control, schedule):
-        """Integrate on a recorded schedule without error estimation or rejected trials."""
-        self._check_state(state)
-        with self.skeleton._context():
-            return diff_adaptive.replay(self, state, self._control(control), schedule)
-
     def state(self, data):
         """Copy a realized Bolt state into independent Torch tensors, including friction anchors."""
         if (data.nworld != self.shape[0] or data.m_state.shape != self.shape
@@ -504,23 +498,34 @@ class Simulator(_Rollout):
         self._check(fiber, "fiber", self.shape)
         return self._muscle_stage(q, v, a, fiber)[:2]
 
-    def step(self, state, excitation, dt, *, record_schedule=False):
+    def step(self, state, excitation, dt):
         """
         Advance using the model's integrator and return the new State.
         Adaptive steps carry the clock and step-size history in the returned state.
-        Set record_schedule=True to return (state, schedule) for step size replay
         """
         self._check_state(state)
         control = self._control(excitation)
         method = self.model.opt.integrator
         if method in diff_adaptive.ADAPTIVE_METHODS:
             with self.skeleton._context():
-                return diff_adaptive.integrate(self, state, control, dt, record_schedule)
+                return diff_adaptive.integrate(self, state, control, dt)
         if method != IntegratorType.EULER_FIXED:
             raise ValueError(f"Unsupported differentiable integrator: {method}")
-        if record_schedule:
-            raise ValueError("Schedule recording requires an adaptive integrator")
         return self._step_fixed(state, control, dt)
+
+    def _record_schedule(self, state, control, dt):
+        """Run an adaptive interval and record its accepted steps for gradient checks."""
+        self._check_state(state)
+        if self.model.opt.integrator not in diff_adaptive.ADAPTIVE_METHODS:
+            raise ValueError("Schedule recording requires an adaptive integrator")
+        with self.skeleton._context():
+            return diff_adaptive.integrate(self, state, self._control(control), dt, record_schedule=True)
+
+    def _replay(self, state, control, schedule):
+        """Evaluate physical outputs on fixed steps without advancing adaptive history."""
+        self._check_state(state)
+        with self.skeleton._context():
+            return diff_adaptive.replay(self, state, self._control(control), schedule)
 
     def _step_fixed(self, state, control, dt):
         excitation = control[:, :self.primary_width]
